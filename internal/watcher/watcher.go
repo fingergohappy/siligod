@@ -36,11 +36,12 @@ type Watcher struct {
 	kickDebounce   time.Duration
 	maxPerTick     int
 
-	mu             sync.Mutex
-	targets        map[string]Target // keyed by PaneID
-	cursors        map[string]*provider.StreamCursor
-	watchedPath    map[string]string // paneID -> watched file path
-	fsw            *fsnotify.Watcher
+	mu           sync.Mutex
+	targets      map[string]Target // keyed by PaneID
+	cursors      map[string]*provider.StreamCursor
+	watchedPath  map[string]string // paneID -> watched file path
+	awaitingFile map[string]bool   // paneID -> attached before transcript existed; read first file from offset 0
+	fsw          *fsnotify.Watcher
 	tickMu         sync.Mutex
 	kickTimer      *time.Timer
 	cancel         context.CancelFunc
@@ -83,6 +84,7 @@ func New(opts Options) *Watcher {
 		targets:      make(map[string]Target),
 		cursors:      make(map[string]*provider.StreamCursor),
 		watchedPath:  make(map[string]string),
+		awaitingFile: make(map[string]bool),
 	}
 	w.loadCursors()
 	return w
@@ -170,13 +172,41 @@ func (w *Watcher) loop(ctx context.Context, fsw *fsnotify.Watcher) {
 	}
 }
 
-// SetTargets replaces the authoritative set of watched sessions and garbage-collects stale watches.
-func (w *Watcher) SetTargets(targets []Target) {
+// MarkAwaitingTranscript marks paneID so the next newly discovered transcript file is read from offset 0
+// instead of skipping to EOF (prevents swallowing Turn #1 on lazy-flush agents like Pi).
+func (w *Watcher) MarkAwaitingTranscript(paneID string) {
+	if paneID == "" {
+		return
+	}
+	w.mu.Lock()
+	w.awaitingFile[paneID] = true
+	w.mu.Unlock()
+}
+
+// SetTargets replaces the authoritative set of watched sessions, garbage-collects stale watches,
+// and returns true if any target was added, removed, or changed its transcript/session binding.
+func (w *Watcher) SetTargets(targets []Target) bool {
 	w.mu.Lock()
 	next := make(map[string]Target, len(targets))
+	changed := false
 	for _, t := range targets {
 		if t.PaneID != "" {
 			next[t.PaneID] = t
+			prev, existed := w.targets[t.PaneID]
+			if !existed {
+				changed = true
+				if t.TranscriptPath == "" && t.NativeSessionID == "" {
+					w.awaitingFile[t.PaneID] = true
+				}
+			} else if prev.TranscriptPath != t.TranscriptPath || prev.NativeSessionID != t.NativeSessionID {
+				changed = true
+			}
+		}
+	}
+	for paneID := range w.targets {
+		if _, keep := next[paneID]; !keep {
+			changed = true
+			delete(w.awaitingFile, paneID)
 		}
 	}
 	for paneID, path := range w.watchedPath {
@@ -189,6 +219,7 @@ func (w *Watcher) SetTargets(targets []Target) {
 	}
 	w.targets = next
 	w.mu.Unlock()
+	return changed
 }
 
 // UpsertTarget adds or updates one target without touching other targets.
@@ -206,6 +237,7 @@ func (w *Watcher) Forget(paneID string) {
 	w.mu.Lock()
 	delete(w.targets, paneID)
 	delete(w.cursors, paneID)
+	delete(w.awaitingFile, paneID)
 	if path, ok := w.watchedPath[paneID]; ok {
 		if w.fsw != nil && path != "" {
 			_ = w.fsw.Remove(path)
@@ -239,11 +271,19 @@ func (w *Watcher) AnchorNow(ctx context.Context, t Target) {
 	}
 	res, err := p.PollTranscript(ctx, ref, nil, w.env)
 	if err != nil || res == nil || res.NextCursor == nil {
+		w.mu.Lock()
+		w.awaitingFile[t.PaneID] = true
+		w.mu.Unlock()
 		return
 	}
 	w.mu.Lock()
 	c := *res.NextCursor
 	w.cursors[t.PaneID] = &c
+	if res.Source != "" {
+		delete(w.awaitingFile, t.PaneID)
+	} else {
+		w.awaitingFile[t.PaneID] = true
+	}
 	w.mu.Unlock()
 	if res.Source != "" {
 		w.ensureWatch(t.PaneID, res.Source)
@@ -291,12 +331,17 @@ func (w *Watcher) Tick(ctx context.Context) {
 		}
 		w.mu.Lock()
 		prev := w.cursors[t.PaneID]
+		awaiting := w.awaitingFile[t.PaneID]
 		var prevCopy *provider.StreamCursor
 		if prev != nil {
 			c := *prev
 			prevCopy = &c
 		}
 		w.mu.Unlock()
+
+		if awaiting && t.TranscriptPath != "" && (prevCopy == nil || prevCopy.File != t.TranscriptPath) {
+			prevCopy = &provider.StreamCursor{File: t.TranscriptPath, Offset: 0}
+		}
 
 		ref := provider.TranscriptRef{
 			PaneID:         t.PaneID,
@@ -308,8 +353,19 @@ func (w *Watcher) Tick(ctx context.Context) {
 		if err != nil || res == nil {
 			continue
 		}
+		if awaiting && res.Source != "" && prevCopy == nil && len(res.Entries) == 0 {
+			zeroCursor := &provider.StreamCursor{File: res.Source, Offset: 0}
+			if r2, err2 := p.PollTranscript(ctx, ref, zeroCursor, w.env); err2 == nil && r2 != nil {
+				res = r2
+			}
+		}
 		if res.Source != "" {
 			w.ensureWatch(t.PaneID, res.Source)
+			if awaiting {
+				w.mu.Lock()
+				delete(w.awaitingFile, t.PaneID)
+				w.mu.Unlock()
+			}
 		}
 		if res.NextCursor != nil {
 			if prevCopy == nil || prevCopy.File != res.NextCursor.File || prevCopy.Offset != res.NextCursor.Offset {

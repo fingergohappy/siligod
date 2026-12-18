@@ -18,8 +18,10 @@ import (
 	"github.com/fingergohappy/siligod/internal/protocol"
 	"github.com/fingergohappy/siligod/internal/provider"
 	"github.com/fingergohappy/siligod/internal/provider/builtins"
+	"github.com/fingergohappy/siligod/internal/provider/pi"
 	"github.com/fingergohappy/siligod/internal/push"
 	"github.com/fingergohappy/siligod/internal/store"
+	"github.com/fingergohappy/siligod/internal/watcher"
 )
 
 type spyMux struct {
@@ -1267,4 +1269,135 @@ func TestQueueAutoDrainOnTranscriptFinalHookAndResume(t *testing.T) {
 		t.Fatalf("expected resume item injected with standard Enter, got text=%v opts=%+v", sm.sentText, sm.sentOpts)
 	}
 	sm.mu.Unlock()
+}
+
+func TestPiLazyFlushFirstTurnUnlocksQueueAutoDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "silico")
+	sessionsRoot := filepath.Join(tmp, "pi-sessions-root")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessionsRoot)
+
+	st, err := store.Open(filepath.Join(tmp, "pi-lazy.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	reg := builtins.DefaultRegistry()
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{{
+		ID:            "%984",
+		Session:       "wechat",
+		Cwd:           projDir,
+		ForegroundCmd: "pi",
+	}}}
+	h.SetMux(sm)
+	h.SetProviders(reg)
+
+	w := watcher.New(watcher.Options{
+		Registry:     reg,
+		CursorPath:   filepath.Join(tmp, "cursors.json"),
+		PollInterval: 30 * time.Second,
+		KickDebounce: 25 * time.Millisecond,
+		OnEntries: func(c context.Context, target watcher.Target, entries []provider.ChatEntry) {
+			h.HandleChatEntries(c, target.SessionID, entries)
+		},
+	})
+	if err := w.Start(ctx); err != nil {
+		t.Fatalf("watcher Start: %v", err)
+	}
+	defer w.Stop()
+	h.SetWatcher(w)
+
+	// 1. Discover and attach fresh Pi session before any .jsonl exists on disk.
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("initial SyncLocalPanes: %v", err)
+	}
+	attached := true
+	if _, err := h.PatchSession(ctx, "sess-fedora-984", protocol.PatchSessionRequest{Attached: &attached}); err != nil {
+		t.Fatalf("PatchSession attach: %v", err)
+	}
+
+	// 2. Send first prompt "hh", then queue "bb" and "cc" while running.
+	if _, err := h.SendPrompt(ctx, "sess-fedora-984", protocol.PromptRequest{Text: "hh", Delivery: protocol.DeliveryAuto}); err != nil {
+		t.Fatalf("SendPrompt hh: %v", err)
+	}
+	if _, err := h.SendPrompt(ctx, "sess-fedora-984", protocol.PromptRequest{Text: "bb", Delivery: protocol.DeliveryQueue}); err != nil {
+		t.Fatalf("SendPrompt bb: %v", err)
+	}
+	if _, err := h.SendPrompt(ctx, "sess-fedora-984", protocol.PromptRequest{Text: "cc", Delivery: protocol.DeliveryQueue}); err != nil {
+		t.Fatalf("SendPrompt cc: %v", err)
+	}
+
+	// 3. Pi lazy-flushes turn #1 (user "hh" + final assistant reply) into a brand-new .jsonl file.
+	sessDir := filepath.Join(sessionsRoot, pi.EncodeCwd(projDir))
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatalf("mkdir sessDir: %v", err)
+	}
+	jsonlPath := filepath.Join(sessDir, "2026-12-18T13-05-53-199Z_01a28942.jsonl")
+	turn1 := `{"type":"session","version":3,"id":"01a28942","timestamp":"2026-12-18T13:05:53.199Z","cwd":"` + projDir + `"}` + "\n" +
+		`{"type":"message","timestamp":"2026-12-18T13:06:10.987Z","message":{"role":"user","content":[{"type":"text","text":"hh"}]}}` + "\n" +
+		`{"type":"message","timestamp":"2026-12-18T13:06:19.525Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Hi! How can I help?"}]}}` + "\n"
+	if err := os.WriteFile(jsonlPath, []byte(turn1), 0o600); err != nil {
+		t.Fatalf("write pi turn1: %v", err)
+	}
+
+	// 4. SyncLocalPanes discovers the brand-new .jsonl and kicks watcher immediately.
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes after turn1: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sess, err := st.GetSession(ctx, "sess-fedora-984")
+		if err == nil && len(sess.Queue) == 1 && sess.Queue[0].Text == "cc" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected queue to auto-drain bb leaving [cc], got queue=%+v status=%s", sess.Queue, sess.Status)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify timeline has hh (NOT duplicated), assistant "Hi! How can I help?", and drained queue item "bb".
+	items, _, err := st.ListTimelineItems(ctx, "sess-fedora-984", "", 50)
+	if err != nil {
+		t.Fatalf("ListTimelineItems: %v", err)
+	}
+	hhCount := 0
+	sawReply := false
+	sawDrainedBB := false
+	for _, it := range items {
+		if it.Type == protocol.TimelineUser && it.Text == "hh" {
+			hhCount++
+		}
+		if it.Type == protocol.TimelineAssistant && strings.Contains(it.Markdown, "Hi! How can I help?") {
+			sawReply = true
+		}
+		if it.Type == protocol.TimelineUser && it.Text == "bb" && it.Origin == "queue" {
+			sawDrainedBB = true
+		}
+	}
+	if hhCount != 1 || !sawReply || !sawDrainedBB {
+		t.Fatalf("unexpected timeline: hhCount=%d sawReply=%v sawDrainedBB=%v items=%+v", hhCount, sawReply, sawDrainedBB, items)
+	}
+
+	// Verify "bb" was injected into Pi pane with standard Enter.
+	sm.mu.Lock()
+	foundBBInject := false
+	for i, txt := range sm.sentText {
+		if txt == "%984:bb" && len(sm.sentOpts[i].SubmitKeys) == 0 {
+			foundBBInject = true
+		}
+	}
+	sm.mu.Unlock()
+	if !foundBBInject {
+		t.Fatalf("expected bb injected with standard Enter, got sentText=%v opts=%+v", sm.sentText, sm.sentOpts)
+	}
 }

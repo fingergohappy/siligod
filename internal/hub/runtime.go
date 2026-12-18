@@ -256,21 +256,21 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 
 		if sess.Attached {
 			if prov := reg.Get(hit.ProviderID); prov != nil {
+				h.mu.RLock()
+				cached := h.liveMeta[sess.ID]
+				h.mu.RUnlock()
+
 				var nativeSID, tp string
+				usedFallback := false
 				if ns := prov.ResolveNativeSession(ctx, p.ID, hit.PID, p.Cwd, false, nil); ns != nil {
 					nativeSID = ns.SessionID
 					tp = ns.TranscriptPath
 				}
-				if tp == "" {
-					h.mu.RLock()
-					cached := h.liveMeta[sess.ID]
-					h.mu.RUnlock()
+				if tp == "" && cached.transcriptPath != "" && !cached.transcriptFallback {
 					if nativeSID == "" {
 						nativeSID = cached.nativeSessionID
 					}
-					if cached.transcriptPath != "" {
-						tp = cached.transcriptPath
-					}
+					tp = cached.transcriptPath
 				}
 				if tp == "" {
 					if ns := prov.ResolveNativeSession(ctx, p.ID, hit.PID, p.Cwd, true, nil); ns != nil {
@@ -278,7 +278,13 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 							nativeSID = ns.SessionID
 						}
 						tp = ns.TranscriptPath
+						if tp != "" {
+							usedFallback = true
+						}
 					}
+				}
+				if tp != "" && cached.transcriptFallback && cached.transcriptPath != "" && tp != cached.transcriptPath && w != nil {
+					w.MarkAwaitingTranscript(p.ID)
 				}
 				if nativeSID != "" || tp != "" {
 					h.mu.Lock()
@@ -288,6 +294,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 					}
 					if tp != "" {
 						m2.transcriptPath = tp
+						m2.transcriptFallback = usedFallback
 					}
 					h.liveMeta[sess.ID] = m2
 					h.mu.Unlock()
@@ -339,9 +346,41 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 	h.mu.Unlock()
 
 	if w != nil {
-		w.SetTargets(watchTargets)
+		if w.SetTargets(watchTargets) {
+			w.Kick(ctx)
+		}
 	}
 	return nil
+}
+
+// pollForNewTranscript quickly re-syncs panes after SendPrompt when a session has not yet bound
+// an authoritative transcript file (e.g. Pi lazy-flush creating its first .jsonl on turn #1).
+func (h *Hub) pollForNewTranscript(sessionID, machineID, startPath string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, wait := range []time.Duration{350 * time.Millisecond, 850 * time.Millisecond, 1300 * time.Millisecond} {
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return
+		}
+		if h.isLocalMachine(machineID) {
+			_ = h.SyncLocalPanes(ctx)
+		} else {
+			h.mu.RLock()
+			cl := h.cluster
+			h.mu.RUnlock()
+			if cl != nil && cl.IsOnline(machineID) {
+				_ = h.SyncRemoteNode(ctx, machineID)
+			}
+		}
+		h.mu.RLock()
+		meta := h.liveMeta[sessionID]
+		h.mu.RUnlock()
+		if meta.transcriptPath != "" && (!meta.transcriptFallback || meta.transcriptPath != startPath) {
+			return
+		}
+	}
 }
 
 // SyncRemoteNode discovers agent sessions and bare panes on a connected Remote Node,

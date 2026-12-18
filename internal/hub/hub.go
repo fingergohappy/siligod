@@ -44,10 +44,11 @@ type clientPresence struct {
 }
 
 type liveSessionMeta struct {
-	agentPID        int
-	nativeSessionID string
-	transcriptPath  string
-	supportsSendNow *bool
+	agentPID           int
+	nativeSessionID    string
+	transcriptPath     string
+	transcriptFallback bool
+	supportsSendNow    *bool
 }
 
 type injectedPromptEcho struct {
@@ -937,6 +938,13 @@ func (h *Hub) SendPrompt(ctx context.Context, sessionID string, req protocol.Pro
 	_, _ = h.emit(ctx, protocol.EventTimelineAppend, sess.ID, map[string]any{"item": item})
 	_, err = h.emit(ctx, protocol.EventSessionUpsert, sess.ID, map[string]any{"session": sess})
 	h.updateLiveActivityAsync(ctx, sess, sess.Preview, "")
+	h.mu.RLock()
+	meta := h.liveMeta[sess.ID]
+	hasLive := h.liveMux != nil || h.cluster != nil
+	h.mu.RUnlock()
+	if hasLive && (meta.transcriptPath == "" || meta.transcriptFallback) {
+		go h.pollForNewTranscript(sess.ID, sess.MachineID, meta.transcriptPath)
+	}
 	return protocol.PromptResponse{
 		Session:         sess,
 		QueuedItem:      nil,
