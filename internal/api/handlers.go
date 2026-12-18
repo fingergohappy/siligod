@@ -528,3 +528,31 @@ func (s *Server) handleKillTmuxSession(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, protocol.DeleteTmuxResponse{OK: true, Target: name})
 }
+
+func (s *Server) handleListMachineDirs(w http.ResponseWriter, r *http.Request) {
+	machineID := r.PathValue("machineId")
+	rawPath := r.URL.Query().Get("path")
+	showHiddenRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("showHidden")))
+	showHidden := showHiddenRaw == "1" || showHiddenRaw == "true"
+	resp, err := s.hub.ListMachineDirs(r.Context(), machineID, rawPath, showHidden)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCreateMachineDir(w http.ResponseWriter, r *http.Request) {
+	machineID := r.PathValue("machineId")
+	var req protocol.CreateDirRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, protocol.ErrBadRequest, err.Error(), nil)
+		return
+	}
+	resp, err := s.hub.CreateMachineDir(r.Context(), machineID, req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}

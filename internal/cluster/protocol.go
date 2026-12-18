@@ -333,3 +333,12 @@ type SaveInboxFileParams struct {
 type SaveInboxFileResult struct {
 	LocalPath string `json:"localPath"`
 }
+
+type ListDirsParams struct {
+	Path       string `json:"path,omitempty"`
+	ShowHidden bool   `json:"showHidden,omitempty"`
+}
+
+type CreateDirParams struct {
+	Path string `json:"path"`
+}

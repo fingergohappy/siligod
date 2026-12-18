@@ -730,3 +730,33 @@ type AgentSessionControlResponse struct {
 	OK      bool         `json:"ok"`
 	Session AgentSession `json:"session"`
 }
+
+// Machine directory browser & create API types (GET/POST /v1/machines/{machineId}/dirs).
+
+type MachineDirEntry struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	DisplayPath string `json:"displayPath"`
+	IsGitRepo   bool   `json:"isGitRepo"`
+	HasSubdirs  bool   `json:"hasSubdirs"`
+}
+
+type MachineDirsResponse struct {
+	MachineID   string            `json:"machineId"`
+	Path        string            `json:"path"`
+	DisplayPath string            `json:"displayPath"`
+	ParentPath  string            `json:"parentPath"`
+	HomePath    string            `json:"homePath"`
+	Exists      bool              `json:"exists"`
+	Entries     []MachineDirEntry `json:"entries"`
+}
+
+type CreateDirRequest struct {
+	Path string `json:"path"`
+}
+
+type CreateDirResponse struct {
+	OK          bool   `json:"ok"`
+	Path        string `json:"path"`
+	DisplayPath string `json:"displayPath"`
+}

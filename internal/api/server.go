@@ -77,6 +77,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/agent/session", s.requireClientAuth(s.handleAgentSessionControl, false))
 	s.mux.HandleFunc("POST /v1/devices/apns", s.requireClientAuth(s.handleRegisterAPNs, false))
 
+	// Machine directory browser & create API.
+	s.mux.HandleFunc("GET /v1/machines/{machineId}/dirs", s.requireClientAuth(s.handleListMachineDirs, false))
+	s.mux.HandleFunc("POST /v1/machines/{machineId}/dirs", s.requireClientAuth(s.handleCreateMachineDir, false))
+
 	// Raw tmux management REST API (§5.6).
 	s.mux.HandleFunc("GET /v1/machines/{machineId}/tmux/panes", s.requireClientAuth(s.handleListTmuxPanes, false))
 	s.mux.HandleFunc("POST /v1/machines/{machineId}/tmux/sessions", s.requireClientAuth(s.handleCreateTmuxSession, false))

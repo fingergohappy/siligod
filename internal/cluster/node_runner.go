@@ -774,6 +774,20 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 			Mode:           p.Mode,
 		}), nil
 
+	case "listDirs":
+		var p ListDirsParams
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return filepreview.ListDirs(p.Path, p.ShowHidden), nil
+
+	case "createDir":
+		var p CreateDirParams
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return filepreview.CreateDir(p.Path)
+
 	case "anchorSession":
 		var p AnchorSessionParams
 		if err := json.Unmarshal(rawParams, &p); err != nil {

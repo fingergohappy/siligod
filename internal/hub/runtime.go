@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fingergohappy/siligod/internal/cluster"
+	"github.com/fingergohappy/siligod/internal/filepreview"
 	"github.com/fingergohappy/siligod/internal/gitdiff"
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/proc"
@@ -2509,6 +2511,65 @@ func (h *Hub) ListTmuxPanes(ctx context.Context, machineID string) (protocol.Tmu
 		views = append(views, paneInfoToView(machineID, p, trackedByPane[p.ID], tree))
 	}
 	return protocol.TmuxPanesResponse{MachineID: machineID, Panes: views}, nil
+}
+
+// ListMachineDirs lists one level of child directories on a local or remote machine.
+func (h *Hub) ListMachineDirs(ctx context.Context, machineID, rawPath string, showHidden bool) (protocol.MachineDirsResponse, error) {
+	h.mu.RLock()
+	cl := h.cluster
+	h.mu.RUnlock()
+
+	if h.isLocalMachine(machineID) {
+		resp := filepreview.ListDirs(rawPath, showHidden)
+		resp.MachineID = h.machineID
+		return resp, nil
+	}
+	if cl == nil || !cl.IsOnline(machineID) {
+		return protocol.MachineDirsResponse{}, fmt.Errorf("%w: machine %s is offline", ErrMachineOffline, machineID)
+	}
+	var resp protocol.MachineDirsResponse
+	if err := cl.CallRPC(ctx, machineID, "listDirs", cluster.ListDirsParams{
+		Path:       rawPath,
+		ShowHidden: showHidden,
+	}, &resp); err != nil {
+		return protocol.MachineDirsResponse{}, err
+	}
+	resp.MachineID = machineID
+	if resp.Entries == nil {
+		resp.Entries = []protocol.MachineDirEntry{}
+	}
+	return resp, nil
+}
+
+// CreateMachineDir creates a directory (mkdir -p) on a local or remote machine.
+func (h *Hub) CreateMachineDir(ctx context.Context, machineID string, req protocol.CreateDirRequest) (protocol.CreateDirResponse, error) {
+	if strings.TrimSpace(req.Path) == "" {
+		return protocol.CreateDirResponse{}, fmt.Errorf("%w: path is required", ErrBadRequest)
+	}
+	h.mu.RLock()
+	cl := h.cluster
+	h.mu.RUnlock()
+
+	if h.isLocalMachine(machineID) {
+		resp, err := filepreview.CreateDir(req.Path)
+		if err != nil {
+			if errors.Is(err, filepreview.ErrEmptyDirPath) {
+				return protocol.CreateDirResponse{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
+			}
+			return protocol.CreateDirResponse{}, err
+		}
+		return resp, nil
+	}
+	if cl == nil || !cl.IsOnline(machineID) {
+		return protocol.CreateDirResponse{}, fmt.Errorf("%w: machine %s is offline", ErrMachineOffline, machineID)
+	}
+	var resp protocol.CreateDirResponse
+	if err := cl.CallRPC(ctx, machineID, "createDir", cluster.CreateDirParams{
+		Path: req.Path,
+	}, &resp); err != nil {
+		return protocol.CreateDirResponse{}, err
+	}
+	return resp, nil
 }
 
 func (h *Hub) CreateTmuxSession(ctx context.Context, machineID string, req protocol.CreateTmuxSessionRequest) (protocol.TmuxPaneActionResponse, error) {
