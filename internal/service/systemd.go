@@ -65,8 +65,9 @@ EnvironmentFile=-%s
 ExecStart=%s %s
 OOMScoreAdjust=0
 OOMPolicy=continue
-ManagedOOMMemoryPressure=none
-ManagedOOMSwap=none
+ManagedOOMMemoryPressure=auto
+ManagedOOMSwap=auto
+ManagedOOMPreference=avoid
 Restart=always
 RestartSec=3
 

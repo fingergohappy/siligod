@@ -39,7 +39,7 @@ func TestSystemdInstallOwnershipAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read unit: %v", err)
 	}
-	if !strings.Contains(string(raw), systemdMarker) || !strings.Contains(string(raw), "ManagedOOMMemoryPressure=none") {
+	if !strings.Contains(string(raw), systemdMarker) || !strings.Contains(string(raw), "ManagedOOMMemoryPressure=auto") || !strings.Contains(string(raw), "ManagedOOMPreference=avoid") {
 		t.Fatalf("unit missing marker or oomd hardening:\n%s", string(raw))
 	}
 
