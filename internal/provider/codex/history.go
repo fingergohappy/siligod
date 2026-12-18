@@ -434,7 +434,13 @@ func ParseCodexLines(lines []string) []provider.ChatEntry {
 					}
 				}
 				lbl := summarizeCodexTool(name, payload["arguments"])
-				out = append(out, provider.ChatEntry{Role: "tool", Text: lbl, ToolLabel: lbl, TS: ts})
+				out = append(out, provider.ChatEntry{
+					Role:      "tool",
+					Text:      lbl,
+					ToolLabel: lbl,
+					ToolDiffs: extractCodexToolDiffs(name, payload["arguments"]),
+					TS:        ts,
+				})
 
 			case "custom_tool_call":
 				name := strField(payload, "name")
@@ -442,7 +448,13 @@ func ParseCodexLines(lines []string) []provider.ChatEntry {
 					continue
 				}
 				lbl := summarizeCodexTool(name, payload["input"])
-				out = append(out, provider.ChatEntry{Role: "tool", Text: lbl, ToolLabel: lbl, TS: ts})
+				out = append(out, provider.ChatEntry{
+					Role:      "tool",
+					Text:      lbl,
+					ToolLabel: lbl,
+					ToolDiffs: extractCodexToolDiffs(name, payload["input"]),
+					TS:        ts,
+				})
 
 			case "function_call_output", "custom_tool_call_output":
 				if txt, isErr, ok := summarizeCodexToolOutput(payload["output"]); ok {
@@ -652,21 +664,38 @@ func (p *Provider) FetchHistory(_ context.Context, ref provider.TranscriptRef, l
 	if limit <= 0 {
 		limit = 20
 	}
-	filtered := make([]provider.ChatEntry, 0, limit)
+	col := provider.NewHistoryTurnCollector(ref.Cwd, true)
 	provider.StreamTailLines(file, provider.MaxHistoryTailBytes, func(line string) {
 		if strings.Contains(line, `"function_call_output"`) || strings.Contains(line, `"custom_tool_call_output"`) {
 			return
 		}
 		for _, e := range ParseCodexLines([]string{line}) {
-			if e.Role == "user" || e.Role == "assistant" {
-				filtered = append(filtered, e)
-			}
+			col.Push(e)
 		}
 	})
-	if len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
+	return col.Results(limit), file, nil
+}
+
+func extractCodexToolDiffs(name string, rawInput any) []protocol.DiffFile {
+	if strings.TrimSpace(name) != "apply_patch" {
+		return nil
 	}
-	return filtered, file, nil
+	parsed := provider.ParseMaybeJSON(rawInput)
+	var patchText string
+	switch v := parsed.(type) {
+	case string:
+		patchText = v
+	case map[string]any:
+		if s, ok := v["input"].(string); ok {
+			patchText = s
+		} else if s, ok := v["patch"].(string); ok {
+			patchText = s
+		}
+	}
+	if strings.TrimSpace(patchText) == "" {
+		return nil
+	}
+	return provider.ParseApplyPatch(patchText)
 }
 
 func strField(m map[string]any, key string) string {

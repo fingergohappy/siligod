@@ -374,7 +374,12 @@ func ParseClaudeLines(lines []string) []provider.ChatEntry {
 		if !ok {
 			continue
 		}
-		var thinkings, texts, tools []string
+		type claudeToolEntry struct {
+			label string
+			diffs []protocol.DiffFile
+		}
+		var thinkings, texts []string
+		var tools []claudeToolEntry
 		var askQs []protocol.PromptQuestion
 		for _, rb := range blocks {
 			b, ok := rb.(map[string]any)
@@ -401,7 +406,10 @@ func ParseClaudeLines(lines []string) []provider.ChatEntry {
 						continue
 					}
 				}
-				tools = append(tools, summarizeClaudeTool(tname, b["input"]))
+				tools = append(tools, claudeToolEntry{
+					label: summarizeClaudeTool(tname, b["input"]),
+					diffs: extractClaudeToolDiffs(tname, b["input"]),
+				})
 			}
 		}
 
@@ -426,7 +434,13 @@ func ParseClaudeLines(lines []string) []provider.ChatEntry {
 			out = append(out, provider.ChatEntry{Role: "question", Text: joined, Questions: askQs, TS: ts})
 		}
 		for _, tl := range tools {
-			out = append(out, provider.ChatEntry{Role: "tool", Text: tl, ToolLabel: tl, TS: ts})
+			out = append(out, provider.ChatEntry{
+				Role:      "tool",
+				Text:      tl.label,
+				ToolLabel: tl.label,
+				ToolDiffs: tl.diffs,
+				TS:        ts,
+			})
 		}
 
 		if msgID != "" && len(out) > 0 && out[len(out)-1].Role == "assistant" &&
@@ -699,18 +713,62 @@ func (p *Provider) FetchHistory(_ context.Context, ref provider.TranscriptRef, l
 	if limit <= 0 {
 		limit = 20
 	}
-	filtered := make([]provider.ChatEntry, 0, limit)
+	col := provider.NewHistoryTurnCollector(ref.Cwd, false)
 	provider.StreamTailLines(file, provider.MaxHistoryTailBytes, func(line string) {
 		for _, e := range ParseClaudeLines([]string{line}) {
-			if e.Role == "user" || (e.Role == "assistant" && (e.IsFinal == nil || *e.IsFinal)) {
-				filtered = append(filtered, e)
-			}
+			col.Push(e)
 		}
 	})
-	if len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
+	return col.Results(limit), file, nil
+}
+
+func extractClaudeToolDiffs(name string, rawInput any) []protocol.DiffFile {
+	obj, ok := provider.ParseMaybeJSON(rawInput).(map[string]any)
+	if !ok {
+		return nil
 	}
-	return filtered, file, nil
+	rawStr := func(k string) string {
+		if s, ok := obj[k].(string); ok {
+			return s
+		}
+		return ""
+	}
+	path := strings.TrimSpace(rawStr("file_path"))
+	if path == "" {
+		path = strings.TrimSpace(rawStr("path"))
+	}
+	if path == "" {
+		return nil
+	}
+	switch name {
+	case "Edit", "MultiEdit":
+		var edits []provider.EditReplacement
+		if rawEdits, ok := obj["edits"].([]any); ok {
+			for _, item := range rawEdits {
+				if m, ok := item.(map[string]any); ok {
+					osStr, _ := m["old_string"].(string)
+					nsStr, _ := m["new_string"].(string)
+					edits = append(edits, provider.EditReplacement{OldText: osStr, NewText: nsStr})
+				}
+			}
+		}
+		if len(edits) == 0 {
+			if _, hasOld := obj["old_string"]; hasOld {
+				edits = append(edits, provider.EditReplacement{
+					OldText: rawStr("old_string"),
+					NewText: rawStr("new_string"),
+				})
+			}
+		}
+		if df, ok := provider.BuildEditDiffFile(path, edits); ok {
+			return []protocol.DiffFile{df}
+		}
+	case "Write":
+		if df, ok := provider.BuildWriteDiffFile(path, rawStr("content"), false); ok {
+			return []protocol.DiffFile{df}
+		}
+	}
+	return nil
 }
 
 func strField(m map[string]any, key string) string {

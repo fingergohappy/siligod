@@ -270,21 +270,16 @@ func (p *Provider) FetchHistory(_ context.Context, ref provider.TranscriptRef, l
 	if limit <= 0 {
 		limit = 20
 	}
-	filtered := make([]provider.ChatEntry, 0, limit)
+	col := provider.NewHistoryTurnCollector(ref.Cwd, false)
 	provider.StreamTailLines(file, provider.MaxHistoryTailBytes, func(line string) {
 		if strings.Contains(line, `"role":"toolResult"`) || strings.Contains(line, `"role": "toolResult"`) {
 			return
 		}
 		for _, e := range ParsePiLines([]string{line}) {
-			if e.Role == "user" || (e.Role == "assistant" && (e.IsFinal == nil || *e.IsFinal)) {
-				filtered = append(filtered, e)
-			}
+			col.Push(e)
 		}
 	})
-	if len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
-	}
-	return filtered, file, nil
+	return col.Results(limit), file, nil
 }
 
 // NormalizeHook converts Pi extension hook payloads into unified NormalizedHookEvents.
@@ -432,7 +427,12 @@ func ParsePiLines(lines []string) []provider.ChatEntry {
 		case "assistant":
 			stopReason := strField(msg, "stopReason")
 			errMsg := strField(msg, "errorMessage")
-			var thinkings, texts, tools []string
+			type piToolEntry struct {
+				label string
+				diffs []protocol.DiffFile
+			}
+			var thinkings, texts []string
+			var tools []piToolEntry
 			var askQs []protocol.PromptQuestion
 
 			switch c := msg["content"].(type) {
@@ -466,7 +466,10 @@ func ParsePiLines(lines []string) []provider.ChatEntry {
 								continue
 							}
 						}
-						tools = append(tools, summarizePiTool(tname, b["arguments"]))
+						tools = append(tools, piToolEntry{
+							label: summarizePiTool(tname, b["arguments"]),
+							diffs: extractPiToolDiffs(tname, b["arguments"]),
+						})
 					}
 				}
 			}
@@ -503,7 +506,13 @@ func ParsePiLines(lines []string) []provider.ChatEntry {
 				}
 			}
 			for _, tl := range tools {
-				out = append(out, provider.ChatEntry{Role: "tool", Text: tl, ToolLabel: tl, TS: ts})
+				out = append(out, provider.ChatEntry{
+					Role:      "tool",
+					Text:      tl.label,
+					ToolLabel: tl.label,
+					ToolDiffs: tl.diffs,
+					TS:        ts,
+				})
 			}
 		}
 	}
@@ -545,6 +554,70 @@ func extractPiTextAndImages(content any) (string, int) {
 		}
 	}
 	return strings.TrimSpace(strings.Join(texts, "\n")), imgs
+}
+
+func extractPiToolDiffs(name string, rawInput any) []protocol.DiffFile {
+	toolName := strings.ToLower(strings.TrimSpace(name))
+	if toolName != "edit" && toolName != "write" {
+		return nil
+	}
+	obj, ok := provider.ParseMaybeJSON(rawInput).(map[string]any)
+	if !ok {
+		return nil
+	}
+	pickStr := func(keys ...string) string {
+		for _, k := range keys {
+			if s, ok := obj[k].(string); ok && s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	path := strings.TrimSpace(pickStr("path", "file_path"))
+	if path == "" {
+		return nil
+	}
+	switch toolName {
+	case "edit":
+		var edits []provider.EditReplacement
+		if rawEdits, ok := obj["edits"].([]any); ok {
+			for _, item := range rawEdits {
+				if m, ok := item.(map[string]any); ok {
+					oldS, _ := m["oldText"].(string)
+					if oldS == "" {
+						oldS, _ = m["old_text"].(string)
+					}
+					if oldS == "" {
+						oldS, _ = m["old_string"].(string)
+					}
+					newS, _ := m["newText"].(string)
+					if newS == "" {
+						newS, _ = m["new_text"].(string)
+					}
+					if newS == "" {
+						newS, _ = m["new_string"].(string)
+					}
+					edits = append(edits, provider.EditReplacement{OldText: oldS, NewText: newS})
+				}
+			}
+		}
+		if len(edits) == 0 {
+			oldS := pickStr("oldText", "old_text", "old_string", "target")
+			newS := pickStr("newText", "new_text", "new_string", "replacement")
+			if oldS != "" || newS != "" {
+				edits = append(edits, provider.EditReplacement{OldText: oldS, NewText: newS})
+			}
+		}
+		if df, ok := provider.BuildEditDiffFile(path, edits); ok {
+			return []protocol.DiffFile{df}
+		}
+	case "write":
+		content := pickStr("content")
+		if df, ok := provider.BuildWriteDiffFile(path, content, false); ok {
+			return []protocol.DiffFile{df}
+		}
+	}
+	return nil
 }
 
 func summarizePiTool(name string, rawInput any) string {

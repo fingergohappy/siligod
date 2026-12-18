@@ -16,6 +16,7 @@ import (
 
 	"github.com/fingergohappy/siligod/internal/cluster"
 	"github.com/fingergohappy/siligod/internal/config"
+	"github.com/fingergohappy/siligod/internal/filepreview"
 	"github.com/fingergohappy/siligod/internal/gitdiff"
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/protocol"
@@ -116,6 +117,7 @@ type Hub struct {
 	queueMu            sync.Mutex
 	lastAutoDrainAt    map[string]time.Time
 	idleScreenStreak   map[string]int
+	turnDiffs          map[string]*provider.TurnDiffAccumulator
 	questionAnswerMode string
 	questionTimings    questionAnswerTimings
 }
@@ -158,6 +160,7 @@ func New(st *store.Store, machineID string) *Hub {
 		liveActivity:     make(map[string]liveActivityTrack),
 		lastAutoDrainAt:    make(map[string]time.Time),
 		idleScreenStreak:   make(map[string]int),
+		turnDiffs:          make(map[string]*provider.TurnDiffAccumulator),
 		questionAnswerMode: config.QuestionAnswerModeNative,
 		questionTimings:    defaultQuestionAnswerTimings(),
 	}
@@ -927,6 +930,7 @@ func (h *Hub) DeleteSession(ctx context.Context, sessionID string) error {
 	delete(h.liveActivity, sessionID)
 	delete(h.termResized, sessionID)
 	delete(h.idleScreenStreak, sessionID)
+	delete(h.turnDiffs, sessionID)
 	h.mu.Unlock()
 	h.clearAutoDrainGuard(sessionID)
 	if getErr == nil {
@@ -1006,6 +1010,7 @@ func (h *Hub) SendPrompt(ctx context.Context, sessionID string, req protocol.Pro
 		return protocol.PromptResponse{}, err
 	}
 	h.recordInjectedEcho(sess.ID, text)
+	h.resetTurnDiff(sess.ID)
 
 	item := protocol.TimelineItem{
 		ID:     h.nextID("tl"),
@@ -1864,6 +1869,7 @@ func (h *Hub) GetDiff(ctx context.Context, sessionID string) (protocol.DiffRespo
 			if err := cl.CallRPC(ctx, sess.MachineID, "getDiff", cluster.GetDiffParams{Cwd: sess.Cwd}, &res); err == nil {
 				return protocol.DiffResponse{
 					SessionID: sess.ID,
+					IsGitRepo: res.IsGitRepo,
 					Branch:    res.Branch,
 					Files:     res.Files,
 					Additions: res.Additions,
@@ -1871,9 +1877,10 @@ func (h *Hub) GetDiff(ctx context.Context, sessionID string) (protocol.DiffRespo
 				}, nil
 			}
 		} else if sess.MachineID == "" || sess.MachineID == h.machineID {
-			if branch, liveFiles, add, del, err := gitdiff.Compute(ctx, sess.Cwd); err == nil {
+			if isRepo, branch, liveFiles, add, del, err := gitdiff.ComputeRepo(ctx, sess.Cwd); err == nil {
 				return protocol.DiffResponse{
 					SessionID: sess.ID,
+					IsGitRepo: isRepo,
 					Branch:    branch,
 					Files:     liveFiles,
 					Additions: add,
@@ -1893,11 +1900,53 @@ func (h *Hub) GetDiff(ctx context.Context, sessionID string) (protocol.DiffRespo
 	}
 	return protocol.DiffResponse{
 		SessionID: sess.ID,
+		IsGitRepo: len(files) > 0 || strings.TrimSpace(sess.Branch) != "",
 		Branch:    sess.Branch,
 		Files:     files,
 		Additions: additions,
 		Deletions: deletions,
 	}, nil
+}
+
+// GetFile returns a read-only sliced preview of a file referenced by a session (local or remote node).
+func (h *Hub) GetFile(ctx context.Context, sessionID string, req filepreview.Request) (protocol.FilePreviewResponse, error) {
+	if strings.TrimSpace(req.Path) == "" {
+		return protocol.FilePreviewResponse{}, fmt.Errorf("%w: path is required", ErrBadRequest)
+	}
+	sess, err := h.store.GetSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.FilePreviewResponse{}, ErrSessionNotFound
+		}
+		return protocol.FilePreviewResponse{}, err
+	}
+
+	h.mu.RLock()
+	cl := h.cluster
+	h.mu.RUnlock()
+
+	if sess.MachineID != "" && !h.isLocalMachine(sess.MachineID) {
+		if cl == nil || !cl.IsOnline(sess.MachineID) {
+			return protocol.FilePreviewResponse{}, fmt.Errorf("%w: machine %s is offline", ErrMachineOffline, sess.MachineID)
+		}
+		var res protocol.FilePreviewResponse
+		if err := cl.CallRPC(ctx, sess.MachineID, "readFile", cluster.ReadFileParams{
+			Cwd:            sess.Cwd,
+			Path:           req.Path,
+			StartLine:      req.StartLine,
+			Limit:          req.Limit,
+			HighlightStart: req.HighlightStart,
+			Mode:           req.Mode,
+		}, &res); err != nil {
+			return protocol.FilePreviewResponse{}, err
+		}
+		res.SessionID = sess.ID
+		return res, nil
+	}
+
+	res := filepreview.Read(ctx, sess.Cwd, req)
+	res.SessionID = sess.ID
+	return res, nil
 }
 
 // RegisterDevice stores or updates APNs / LiveActivity / Bark push tokens.

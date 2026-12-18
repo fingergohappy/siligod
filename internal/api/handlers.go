@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fingergohappy/siligod/internal/filepreview"
 	"github.com/fingergohappy/siligod/internal/hub"
 	"github.com/fingergohappy/siligod/internal/protocol"
 )
@@ -335,6 +336,33 @@ func (s *Server) handleSendKeys(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetDiff(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
 	resp, err := s.hub.GetDiff(r.Context(), sessionID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("id")
+	q := r.URL.Query()
+	reqPath := strings.TrimSpace(q.Get("path"))
+	if reqPath == "" {
+		writeError(w, http.StatusBadRequest, protocol.ErrBadRequest, "path is required", nil)
+		return
+	}
+	startLine, _ := strconv.Atoi(strings.TrimSpace(q.Get("startLine")))
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	highlightStart, _ := strconv.Atoi(strings.TrimSpace(q.Get("highlightStart")))
+	mode := strings.TrimSpace(q.Get("mode"))
+
+	resp, err := s.hub.GetFile(r.Context(), sessionID, filepreview.Request{
+		Path:           reqPath,
+		StartLine:      startLine,
+		Limit:          limit,
+		HighlightStart: highlightStart,
+		Mode:           mode,
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return

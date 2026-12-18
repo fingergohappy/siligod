@@ -220,12 +220,13 @@ type StepItem struct {
 	Badge  string `json:"badge,omitempty"`
 }
 
-// DiffSummary provides compact git diff metadata attached to an assistant reply.
+// DiffSummary provides compact diff metadata (and optional per-file hunks) attached to an assistant reply.
 type DiffSummary struct {
-	Summary   string `json:"summary"`
-	FileCount int    `json:"fileCount"`
-	Additions int    `json:"additions"`
-	Deletions int    `json:"deletions"`
+	Summary   string     `json:"summary"`
+	FileCount int        `json:"fileCount"`
+	Additions int        `json:"additions"`
+	Deletions int        `json:"deletions"`
+	Files     []DiffFile `json:"files,omitempty"`
 }
 
 // AttachmentKind discriminates media attachment types.
@@ -557,10 +558,32 @@ type OKResponse struct {
 
 type DiffResponse struct {
 	SessionID string     `json:"sessionId"`
+	IsGitRepo bool       `json:"isGitRepo"`
 	Branch    string     `json:"branch"`
 	Files     []DiffFile `json:"files"`
 	Additions int        `json:"additions"`
 	Deletions int        `json:"deletions"`
+}
+
+// FilePreviewResponse is returned by GET /v1/sessions/{id}/file.
+type FilePreviewResponse struct {
+	SessionID      string   `json:"sessionId"`
+	Path           string   `json:"path"`
+	DisplayPath    string   `json:"displayPath"`
+	FileName       string   `json:"fileName"`
+	Kind           string   `json:"kind"` // text | markdown | image | binary | not_found | ambiguous
+	Language       string   `json:"language"`
+	MimeType       string   `json:"mimeType"`
+	Size           int64    `json:"size"`
+	TotalLines     int      `json:"totalLines"`
+	StartLine      int      `json:"startLine"`
+	EndLine        int      `json:"endLine"`
+	HasMoreBefore  bool     `json:"hasMoreBefore"`
+	HasMoreAfter   bool     `json:"hasMoreAfter"`
+	TruncatedLines bool     `json:"truncatedLines"`
+	Content        string   `json:"content"`
+	ImageBase64    *string  `json:"imageBase64"`
+	Candidates     []string `json:"candidates"`
 }
 
 type APNsDeviceRegistration struct {

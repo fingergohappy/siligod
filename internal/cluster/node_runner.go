@@ -20,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/fingergohappy/siligod/internal/filepreview"
 	"github.com/fingergohappy/siligod/internal/gitdiff"
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/proc"
@@ -744,11 +745,24 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		branch, files, add, del, err := gitdiff.Compute(ctx, p.Cwd)
+		isRepo, branch, files, add, del, err := gitdiff.ComputeRepo(ctx, p.Cwd)
 		if err != nil {
 			return nil, err
 		}
-		return GetDiffResult{Branch: branch, Files: files, Additions: add, Deletions: del}, nil
+		return GetDiffResult{IsGitRepo: isRepo, Branch: branch, Files: files, Additions: add, Deletions: del}, nil
+
+	case "readFile":
+		var p ReadFileParams
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return filepreview.Read(ctx, p.Cwd, filepreview.Request{
+			Path:           p.Path,
+			StartLine:      p.StartLine,
+			Limit:          p.Limit,
+			HighlightStart: p.HighlightStart,
+			Mode:           p.Mode,
+		}), nil
 
 	case "anchorSession":
 		var p AnchorSessionParams

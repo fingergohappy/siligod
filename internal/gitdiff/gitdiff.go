@@ -78,16 +78,24 @@ func ReadBranchFast(cwd string) string {
 // Compute inspects a git working directory and returns branch, structured DiffFile[], and totals.
 // If cwd is not inside a git repository, returns empty files with nil error.
 func Compute(ctx context.Context, cwd string) (branch string, files []protocol.DiffFile, additions int, deletions int, err error) {
+	_, branch, files, additions, deletions, err = ComputeRepo(ctx, cwd)
+	return branch, files, additions, deletions, err
+}
+
+// ComputeRepo inspects a working directory, reporting whether it is inside a git work tree
+// alongside branch, structured DiffFile[], and totals.
+func ComputeRepo(ctx context.Context, cwd string) (isGitRepo bool, branch string, files []protocol.DiffFile, additions int, deletions int, err error) {
 	files = []protocol.DiffFile{}
 	dir := expandHome(cwd)
 	if dir == "" {
-		return "", files, 0, 0, nil
+		return false, "", files, 0, 0, nil
 	}
 
 	// Check if inside a git work tree.
 	if out, gitErr := runGit(ctx, dir, "rev-parse", "--is-inside-work-tree"); gitErr != nil || strings.TrimSpace(out) != "true" {
-		return "", files, 0, 0, nil
+		return false, "", files, 0, 0, nil
 	}
+	isGitRepo = true
 
 	if bOut, bErr := runGit(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD"); bErr == nil {
 		branch = strings.TrimSpace(bOut)
@@ -133,7 +141,7 @@ func Compute(ctx context.Context, cwd string) (branch string, files []protocol.D
 		additions += f.Additions
 		deletions += f.Deletions
 	}
-	return branch, files, additions, deletions, nil
+	return isGitRepo, branch, files, additions, deletions, nil
 }
 
 // ParseUnifiedDiff parses standard `git diff --no-color --unified=3` output into structured DiffFile slices.

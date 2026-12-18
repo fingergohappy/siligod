@@ -158,9 +158,18 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 			continue
 		}
 		records = append(records, rec)
-		if rec.StepIndex != nil && slices.Contains(rec.TruncatedFields, "content") &&
-			(rec.Type == "PLANNER_RESPONSE" || rec.Type == "USER_INPUT") {
-			needFull[*rec.StepIndex] = struct{}{}
+		if rec.StepIndex != nil {
+			if slices.Contains(rec.TruncatedFields, "content") &&
+				(rec.Type == "PLANNER_RESPONSE" || rec.Type == "USER_INPUT") {
+				needFull[*rec.StepIndex] = struct{}{}
+			} else if slices.Contains(rec.TruncatedFields, "tool_calls") && rec.Type == "PLANNER_RESPONSE" {
+				for _, tc := range rec.ToolCalls {
+					if tc.Name == "edit_file" || tc.Name == "write_file" || tc.Name == "ask_question" {
+						needFull[*rec.StepIndex] = struct{}{}
+						break
+					}
+				}
+			}
 		}
 	}
 
@@ -173,10 +182,19 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 	var out []provider.ChatEntry
 	for _, rec := range records {
 		content := rec.Content
+		toolCalls := rec.ToolCalls
 		if rec.StepIndex != nil && fullMap != nil {
 			if fullRec, ok := fullMap[*rec.StepIndex]; ok {
 				if fc, ok := fullRec["content"].(string); ok {
 					content = fc
+				}
+				if rawTCs, ok := fullRec["tool_calls"]; ok {
+					if b, err := json.Marshal(rawTCs); err == nil {
+						var fullTCs []agyToolCall
+						if json.Unmarshal(b, &fullTCs) == nil && len(fullTCs) > 0 {
+							toolCalls = fullTCs
+						}
+					}
 				}
 			}
 		}
@@ -192,11 +210,11 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 			if strings.TrimSpace(rec.Thinking) != "" {
 				out = append(out, provider.ChatEntry{Role: "thinking", Text: provider.ClipLine(rec.Thinking, 140), TS: ts})
 			}
-			hasTools := len(rec.ToolCalls) > 0
+			hasTools := len(toolCalls) > 0
 			trimmed := strings.TrimSpace(content)
 
 			var askQs []protocol.PromptQuestion
-			for _, tc := range rec.ToolCalls {
+			for _, tc := range toolCalls {
 				if tc.Name == "ask_question" {
 					askQs = provider.ParseAskQuestions(tc.Args)
 					break
@@ -206,13 +224,19 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 				isFinal := !hasTools
 				out = append(out, provider.ChatEntry{Role: "assistant", Text: trimmed, IsFinal: &isFinal, TS: ts})
 			}
-			for _, tc := range rec.ToolCalls {
+			for _, tc := range toolCalls {
 				if tc.Name == "ask_question" && len(askQs) > 0 {
 					out = append(out, provider.ChatEntry{Role: "question", Text: trimmed, Questions: askQs, TS: ts})
 					continue
 				}
 				lbl := summarizeAgyTool(tc)
-				out = append(out, provider.ChatEntry{Role: "tool", Text: lbl, ToolLabel: lbl, TS: ts})
+				out = append(out, provider.ChatEntry{
+					Role:      "tool",
+					Text:      lbl,
+					ToolLabel: lbl,
+					ToolDiffs: extractAgyToolDiffs(tc),
+					TS:        ts,
+				})
 			}
 
 		case rec.Type == "GENERIC" && rec.Source == "MODEL" && strings.TrimSpace(content) != "":
@@ -601,16 +625,85 @@ func (p *Provider) FetchHistory(_ context.Context, ref provider.TranscriptRef, l
 		tailLimit = 400
 	}
 	all := ParseAgyLines(provider.ReadTailLines(file, tailLimit), file)
-	filtered := make([]provider.ChatEntry, 0, len(all))
+	col := provider.NewHistoryTurnCollector(ref.Cwd, false)
 	for _, e := range all {
-		if e.Role == "user" || (e.Role == "assistant" && (e.IsFinal == nil || *e.IsFinal)) {
-			filtered = append(filtered, e)
+		col.Push(e)
+	}
+	return col.Results(limit), file, nil
+}
+
+func unquoteAgyArg(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var inner string
+		if json.Unmarshal([]byte(trimmed), &inner) == nil {
+			return inner
 		}
 	}
-	if len(filtered) > limit {
-		filtered = filtered[len(filtered)-limit:]
+	return s
+}
+
+func boolAgyArg(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.EqualFold(strings.TrimSpace(x), "true")
+	default:
+		return false
 	}
-	return filtered, file, nil
+}
+
+func extractAgyToolDiffs(tc agyToolCall) []protocol.DiffFile {
+	if len(tc.Args) == 0 {
+		return nil
+	}
+	switch tc.Name {
+	case "edit_file":
+		path := strings.TrimSpace(unquoteAgyArg(tc.Args["Path"]))
+		if path == "" {
+			return nil
+		}
+		var edits []provider.EditReplacement
+		if rawEdits, ok := tc.Args["Edits"]; ok && rawEdits != nil {
+			if arr, ok := provider.ParseMaybeJSON(rawEdits).([]any); ok {
+				for _, item := range arr {
+					if m, ok := item.(map[string]any); ok {
+						edits = append(edits, provider.EditReplacement{
+							OldText: unquoteAgyArg(m["Target"]),
+							NewText: unquoteAgyArg(m["Replacement"]),
+						})
+					}
+				}
+			}
+		}
+		if len(edits) == 0 {
+			if _, hasT := tc.Args["Target"]; hasT {
+				edits = append(edits, provider.EditReplacement{
+					OldText: unquoteAgyArg(tc.Args["Target"]),
+					NewText: unquoteAgyArg(tc.Args["Replacement"]),
+				})
+			}
+		}
+		if df, ok := provider.BuildEditDiffFile(path, edits); ok {
+			return []protocol.DiffFile{df}
+		}
+	case "write_file":
+		path := strings.TrimSpace(unquoteAgyArg(tc.Args["Path"]))
+		if path == "" {
+			return nil
+		}
+		content := unquoteAgyArg(tc.Args["Content"])
+		isAppend := boolAgyArg(tc.Args["Append"])
+		if df, ok := provider.BuildWriteDiffFile(path, content, isAppend); ok {
+			return []protocol.DiffFile{df}
+		}
+	}
+	return nil
 }
 
 func asStr(v any) string {

@@ -268,10 +268,20 @@ type GetDiffParams struct {
 }
 
 type GetDiffResult struct {
+	IsGitRepo bool                `json:"isGitRepo"`
 	Branch    string              `json:"branch"`
 	Files     []protocol.DiffFile `json:"files"`
 	Additions int                 `json:"additions"`
 	Deletions int                 `json:"deletions"`
+}
+
+type ReadFileParams struct {
+	Cwd            string `json:"cwd"`
+	Path           string `json:"path"`
+	StartLine      int    `json:"startLine,omitempty"`
+	Limit          int    `json:"limit,omitempty"`
+	HighlightStart int    `json:"highlightStart,omitempty"`
+	Mode           string `json:"mode,omitempty"`
 }
 
 type AnchorSessionParams struct {

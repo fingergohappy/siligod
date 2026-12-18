@@ -474,6 +474,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 				delete(h.historyEmptyAt, s.ID)
 				delete(h.recentInjected, s.ID)
 				delete(h.idleScreenStreak, s.ID)
+				delete(h.turnDiffs, s.ID)
 				h.mu.Unlock()
 				if w != nil {
 					w.Forget(s.PaneID)
@@ -702,6 +703,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 				delete(h.historyEmptyAt, s.ID)
 				delete(h.recentInjected, s.ID)
 				delete(h.idleScreenStreak, s.ID)
+				delete(h.turnDiffs, s.ID)
 				h.mu.Unlock()
 				cl.ForgetPane(nodeID, s.PaneID)
 				_, _ = h.emit(ctx, protocol.EventSessionRemove, s.ID, map[string]any{"sessionId": s.ID})
@@ -933,11 +935,12 @@ func chatEntriesToTimelineItems(sessionID string, entries []provider.ChatEntry) 
 			}
 			isFinal := e.IsFinal == nil || *e.IsFinal
 			out = append(out, protocol.TimelineItem{
-				ID:       id,
-				Type:     protocol.TimelineAssistant,
-				TS:       ts,
-				Markdown: e.Text,
-				IsFinal:  &isFinal,
+				ID:          id,
+				Type:        protocol.TimelineAssistant,
+				TS:          ts,
+				Markdown:    e.Text,
+				IsFinal:     &isFinal,
+				DiffSummary: e.DiffSummary,
 			})
 		case "question":
 			if len(e.Questions) == 0 {
@@ -1072,6 +1075,43 @@ func (h *Hub) consumeInjectedEcho(sessionID, text string) bool {
 	return matched
 }
 
+func (h *Hub) resetTurnDiff(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	h.mu.Lock()
+	delete(h.turnDiffs, sessionID)
+	h.mu.Unlock()
+}
+
+func (h *Hub) recordTurnDiff(sessionID string, files []protocol.DiffFile) {
+	if sessionID == "" || len(files) == 0 {
+		return
+	}
+	h.mu.Lock()
+	acc := h.turnDiffs[sessionID]
+	if acc == nil {
+		acc = provider.NewTurnDiffAccumulator()
+		h.turnDiffs[sessionID] = acc
+	}
+	acc.Add(files)
+	h.mu.Unlock()
+}
+
+func (h *Hub) consumeTurnDiff(sessionID, cwd string) *protocol.DiffSummary {
+	if sessionID == "" {
+		return nil
+	}
+	h.mu.Lock()
+	acc := h.turnDiffs[sessionID]
+	delete(h.turnDiffs, sessionID)
+	h.mu.Unlock()
+	if acc == nil {
+		return nil
+	}
+	return acc.Build(cwd)
+}
+
 // HandleChatEntries translates incremental provider ChatEntries into structured TimelineItems,
 // updates session state, emits live events, and triggers per-device offline push notifications.
 func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries []provider.ChatEntry) {
@@ -1095,6 +1135,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 			sawNewTurnActivity = true
 			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			h.resetIdleScreenStreak(sessionID)
+			h.resetTurnDiff(sessionID)
 			if h.consumeInjectedEcho(sessionID, e.Text) {
 				sess.Status = protocol.StatusRunning
 				sess.Preview = provider.ClipLine(e.Text, 80)
@@ -1116,6 +1157,9 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 			sawNewTurnActivity = true
 			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			h.resetIdleScreenStreak(sessionID)
+			if e.Role == "tool" && len(e.ToolDiffs) > 0 {
+				h.recordTurnDiff(sessionID, e.ToolDiffs)
+			}
 			itemID := h.nextID("tl")
 			status := "ok"
 			if e.IsError {
@@ -1133,12 +1177,17 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 		case "assistant":
 			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			isFinal := e.IsFinal == nil || *e.IsFinal
+			diffSummary := e.DiffSummary
+			if isFinal && diffSummary == nil {
+				diffSummary = h.consumeTurnDiff(sessionID, sess.Cwd)
+			}
 			item := protocol.TimelineItem{
-				ID:       h.nextID("tl"),
-				Type:     protocol.TimelineAssistant,
-				TS:       itemTS,
-				Markdown: e.Text,
-				IsFinal:  &isFinal,
+				ID:          h.nextID("tl"),
+				Type:        protocol.TimelineAssistant,
+				TS:          itemTS,
+				Markdown:    e.Text,
+				IsFinal:     &isFinal,
+				DiffSummary: diffSummary,
 			}
 			_ = h.store.AppendTimelineItem(ctx, sessionID, item)
 			ev, _ := h.emit(ctx, protocol.EventTimelineAppend, sessionID, map[string]any{"item": item})

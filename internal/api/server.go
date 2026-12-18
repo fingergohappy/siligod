@@ -70,6 +70,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/sessions/{id}/commands", s.requireClientAuth(s.handleGetCommands, false))
 	s.mux.HandleFunc("POST /v1/sessions/{id}/keys", s.requireClientAuth(s.handleSendKeys, false))
 	s.mux.HandleFunc("GET /v1/sessions/{id}/diff", s.requireClientAuth(s.handleGetDiff, false))
+	s.mux.HandleFunc("GET /v1/sessions/{id}/file", s.requireClientAuth(s.handleGetFile, false))
 	s.mux.HandleFunc("POST /v1/sessions/{id}/attachments", s.requireClientAuth(s.handleUploadSessionAttachments, false))
 	s.mux.HandleFunc("GET /v1/media/{id}", s.requireClientAuth(s.handleGetMedia, true))
 	s.mux.HandleFunc("POST /v1/agent/send", s.requireClientAuth(s.handleAgentSend, false))

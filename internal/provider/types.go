@@ -55,13 +55,15 @@ type NormalizedHookEvent struct {
 
 // ChatEntry is one normalized conversation/tool entry parsed from a provider's JSONL transcript.
 type ChatEntry struct {
-	Role      string // user | assistant | tool | thinking | tool_result | question | background
-	Text      string
-	IsFinal   *bool
-	ToolLabel string
-	IsError   bool
-	Questions []protocol.PromptQuestion
-	TS        string
+	Role        string                    // user | assistant | tool | thinking | tool_result | question | background
+	Text        string
+	IsFinal     *bool
+	ToolLabel   string
+	IsError     bool
+	Questions   []protocol.PromptQuestion
+	ToolDiffs   []protocol.DiffFile   `json:"toolDiffs,omitempty"`
+	DiffSummary *protocol.DiffSummary `json:"diffSummary,omitempty"`
+	TS          string
 }
 
 // TranscriptRef locates a session's native transcript file.
