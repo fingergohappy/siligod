@@ -563,6 +563,20 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 		}
 		return map[string]bool{"ok": false}, errors.New("mux does not support pane resize")
 
+	case "restorePaneSize":
+		if r.opts.Mux == nil {
+			return nil, errors.New("mux not configured")
+		}
+		var p RestorePaneSizeParams
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if restorer, ok := r.opts.Mux.(mux.PaneResizeRestorer); ok {
+			err := restorer.RestorePaneSize(ctx, p.PaneID)
+			return map[string]bool{"ok": err == nil}, err
+		}
+		return map[string]bool{"ok": true}, nil
+
 	case "captureScreen":
 		var p CaptureScreenParams
 		if err := json.Unmarshal(rawParams, &p); err != nil {

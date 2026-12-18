@@ -1409,20 +1409,47 @@ func (h *Hub) resizeLiveTerminal(ctx context.Context, sess protocol.AgentSession
 	}, nil)
 }
 
+func (h *Hub) restoreLiveTerminalSize(ctx context.Context, sess protocol.AgentSession) {
+	h.mu.RLock()
+	m := h.liveMux
+	cl := h.cluster
+	h.mu.RUnlock()
+	if sess.PaneID == "" {
+		return
+	}
+	if h.isLocalMachine(sess.MachineID) {
+		if restorer, ok := m.(mux.PaneResizeRestorer); ok {
+			_ = restorer.RestorePaneSize(ctx, sess.PaneID)
+		}
+		return
+	}
+	if cl != nil && cl.IsOnline(sess.MachineID) {
+		_ = cl.CallRPC(ctx, sess.MachineID, "restorePaneSize", cluster.RestorePaneSizeParams{
+			PaneID: sess.PaneID,
+		}, nil)
+	}
+}
+
 func (h *Hub) stopLiveTerminalStream(sessionID string) {
 	h.mu.Lock()
 	cancel, hasLocal := h.termLive[sessionID]
 	delete(h.termLive, sessionID)
+	wasResized := h.termResized[sessionID]
+	delete(h.termResized, sessionID)
 	cl := h.cluster
 	h.mu.Unlock()
 
 	if hasLocal && cancel != nil {
 		cancel()
 	}
-	if cl != nil {
-		if sess, err := h.store.GetSession(context.Background(), sessionID); err == nil && !h.isLocalMachine(sess.MachineID) && sess.PaneID != "" {
-			cl.UnsubscribeTerminal(sess.MachineID, sess.PaneID)
-		}
+	sess, sessErr := h.store.GetSession(context.Background(), sessionID)
+	if cl != nil && sessErr == nil && !h.isLocalMachine(sess.MachineID) && sess.PaneID != "" {
+		cl.UnsubscribeTerminal(sess.MachineID, sess.PaneID)
+	}
+	if wasResized && sessErr == nil && sess.PaneID != "" {
+		restoreCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer rCancel()
+		h.restoreLiveTerminalSize(restoreCtx, sess)
 	}
 }
 

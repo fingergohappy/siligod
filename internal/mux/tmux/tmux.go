@@ -657,6 +657,21 @@ func (d *Driver) ResizePane(ctx context.Context, paneID string, cols, rows int) 
 	return nil
 }
 
+// RestorePaneSize snaps the window back to the attached client's dimensions and clears
+// the per-window `window-size manual` pin set by `tmux resize-window`.
+func (d *Driver) RestorePaneSize(ctx context.Context, paneID string) error {
+	if !IsPaneID(paneID) {
+		return fmt.Errorf("invalid pane id: %q", paneID)
+	}
+	// Best-effort snap back to attached client dimensions first (note: `resize-window -A` itself
+	// may set `window-size manual`, so we MUST unset `window-size` AFTERWARD).
+	_, _, _ = d.run(ctx, 3*time.Second, "resize-window", "-A", "-t", paneID)
+	if _, stderr, err := d.run(ctx, 3*time.Second, "set-window-option", "-u", "-t", paneID, "window-size"); err != nil {
+		return fmt.Errorf("tmux unset window-size: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
 // CapturePane captures the recent visible screen tail of paneID.
 func (d *Driver) CapturePane(ctx context.Context, paneID string, lines int, keepANSI bool) (string, error) {
 	if !IsPaneID(paneID) {

@@ -30,9 +30,10 @@ type spyMux struct {
 	sentText     []string
 	sentOpts     []mux.SendTextOptions
 	sentKeys     []string
-	sentRaw      [][]byte
-	resizedTo    [][2]int
-	killedPanes  []string
+	sentRaw       [][]byte
+	resizedTo     [][2]int
+	restoredPanes []string
+	killedPanes   []string
 	killedSess   []string
 	streamStarts atomic.Int32
 	streamStops  atomic.Int32
@@ -105,6 +106,13 @@ func (s *spyMux) CaptureTerminalSnapshot(_ context.Context, paneID string) (mux.
 func (s *spyMux) ResizePane(_ context.Context, _ string, cols, rows int) error {
 	s.mu.Lock()
 	s.resizedTo = append(s.resizedTo, [2]int{cols, rows})
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) RestorePaneSize(_ context.Context, paneID string) error {
+	s.mu.Lock()
+	s.restoredPanes = append(s.restoredPanes, paneID)
 	s.mu.Unlock()
 	return nil
 }
@@ -934,6 +942,16 @@ func TestVT100TerminalStreamAndRawInput(t *testing.T) {
 	case dup := <-ch2:
 		t.Fatalf("expected overlapping resizes to emit only 1 snapshot, got extra %s", string(dup.Payload))
 	case <-time.After(220 * time.Millisecond):
+	}
+
+	// Unsubscribing the last terminal viewer automatically restores the resized pane/window size.
+	cancel1()
+	cancel2()
+	sm.mu.Lock()
+	restored := append([]string(nil), sm.restoredPanes...)
+	sm.mu.Unlock()
+	if len(restored) != 1 || restored[0] != sess.PaneID {
+		t.Fatalf("expected RestorePaneSize called once for %s on last unsubscribe, got %v", sess.PaneID, restored)
 	}
 }
 

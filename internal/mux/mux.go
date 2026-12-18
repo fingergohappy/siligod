@@ -81,6 +81,11 @@ type PaneResizer interface {
 	ResizePane(ctx context.Context, paneID string, cols, rows int) error
 }
 
+// PaneResizeRestorer restores a window/pane back to automatic client sizing after mobile resize.
+type PaneResizeRestorer interface {
+	RestorePaneSize(ctx context.Context, paneID string) error
+}
+
 // TmuxAdmin is an optional interface for raw session/window management beyond the 6-method Multiplexer core.
 type TmuxAdmin interface {
 	CreateSession(ctx context.Context, name, windowName, cwd, command string, waitMs int) (PaneInfo, string, error)

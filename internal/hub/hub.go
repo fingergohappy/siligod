@@ -93,6 +93,7 @@ type Hub struct {
 	termSubs      map[string]map[uint64]chan protocol.EventEnvelope
 	termLive      map[string]context.CancelFunc
 	termResizeGen map[string]uint64
+	termResized   map[string]bool
 	lastTermSnap  map[string]termSnapStamp
 	termFrameSeq  atomic.Uint64
 	nextSubID     atomic.Uint64
@@ -142,6 +143,7 @@ func New(st *store.Store, machineID string) *Hub {
 		termSubs:        make(map[string]map[uint64]chan protocol.EventEnvelope),
 		termLive:        make(map[string]context.CancelFunc),
 		termResizeGen:   make(map[string]uint64),
+		termResized:     make(map[string]bool),
 		lastTermSnap:    make(map[string]termSnapStamp),
 		liveMeta:        make(map[string]liveSessionMeta),
 		historyHydrated: make(map[string]bool),
@@ -838,6 +840,7 @@ func (h *Hub) DeleteSession(ctx context.Context, sessionID string) error {
 	delete(h.historyEmptyAt, sessionID)
 	delete(h.recentInjected, sessionID)
 	delete(h.liveActivity, sessionID)
+	delete(h.termResized, sessionID)
 	h.mu.Unlock()
 	h.clearAutoDrainGuard(sessionID)
 	if getErr == nil {
@@ -1650,6 +1653,9 @@ func (h *Hub) ResizeTerminal(ctx context.Context, sessionID string, cols, rows i
 	if err := h.resizeLiveTerminal(ctx, sess, cols, rows); err != nil {
 		return err
 	}
+	h.mu.Lock()
+	h.termResized[sessionID] = true
+	h.mu.Unlock()
 	go func() {
 		// Brief grace window so TUI apps handle SIGWINCH and repaint before we capture.
 		time.Sleep(120 * time.Millisecond)

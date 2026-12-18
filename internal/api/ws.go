@@ -65,16 +65,20 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Track per-connection terminal subscriptions so all are cleaned up on disconnect.
+	// Track per-connection terminal subscriptions so all are cleaned up synchronously on unsubscribe/disconnect.
 	var termMu sync.Mutex
-	termCancels := make(map[string]context.CancelFunc)
+	termCancels := make(map[string]func())
 	cleanupAllTerm := func() {
 		termMu.Lock()
-		for sid, c := range termCancels {
-			c()
+		stops := make([]func(), 0, len(termCancels))
+		for sid, stop := range termCancels {
+			stops = append(stops, stop)
 			delete(termCancels, sid)
 		}
 		termMu.Unlock()
+		for _, stop := range stops {
+			stop()
+		}
 	}
 	defer cleanupAllTerm()
 
@@ -88,18 +92,29 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		subCtx, subCancel := context.WithCancel(ctx)
-		termCancels[sessionID] = subCancel
+		done := make(chan struct{})
+		termCancels[sessionID] = func() {
+			subCancel()
+			<-done
+		}
 		termMu.Unlock()
 
 		_, frameCh, cancelHubSub := s.hub.SubscribeTerminal(sessionID)
 		go func() {
+			defer close(done)
 			defer cancelHubSub()
 			for {
 				select {
 				case <-subCtx.Done():
 					return
 				case frame := <-frameCh:
-					enqueue(frame)
+					select {
+					case outCh <- frame:
+					case <-subCtx.Done():
+						return
+					case <-ctx.Done():
+						return
+					}
 				}
 			}
 		}()
@@ -107,11 +122,14 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 
 	unsubscribeTerm := func(sessionID string) {
 		termMu.Lock()
-		if c, ok := termCancels[sessionID]; ok {
-			c()
+		stop, ok := termCancels[sessionID]
+		if ok {
 			delete(termCancels, sessionID)
 		}
 		termMu.Unlock()
+		if ok && stop != nil {
+			stop()
+		}
 	}
 
 	// Replay missed events if after_seq > 0.

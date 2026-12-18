@@ -310,13 +310,25 @@ func TestIsolatedTmuxEndToEndAndControlModeStream(t *testing.T) {
 		t.Fatalf("SendKey: %v", err)
 	}
 
-	// Verify ResizePane works on single-pane window (via resize-window) and split window (via resize-pane).
+	// Verify ResizePane works on single-pane window (via resize-window) and RestorePaneSize unsets window-size manual.
 	if err := drv.ResizePane(ctx, pane.ID, 90, 30); err != nil {
 		t.Fatalf("ResizePane single-pane: %v", err)
 	}
 	snapSingle, err := drv.CaptureTerminalSnapshot(ctx, pane.ID)
 	if err != nil || snapSingle.Cols != 90 || snapSingle.Rows != 30 {
 		t.Fatalf("single-pane resize expected 90x30, got %dx%d err=%v", snapSingle.Cols, snapSingle.Rows, err)
+	}
+	if wsOut, _, err := drv.run(ctx, 3*time.Second, "show-window-options", "-t", pane.ID, "-v", "window-size"); err != nil || strings.TrimSpace(wsOut) != "manual" {
+		t.Fatalf("expected window-size=manual after resize-window, got %q err=%v", strings.TrimSpace(wsOut), err)
+	}
+	if err := drv.RestorePaneSize(ctx, pane.ID); err != nil {
+		t.Fatalf("RestorePaneSize: %v", err)
+	}
+	if wsOut, _, _ := drv.run(ctx, 3*time.Second, "show-window-options", "-t", pane.ID, "-v", "window-size"); strings.TrimSpace(wsOut) != "" {
+		t.Fatalf("expected window-size unset after RestorePaneSize, got %q", strings.TrimSpace(wsOut))
+	}
+	if err := drv.ResizePane(ctx, pane.ID, 90, 30); err != nil {
+		t.Fatalf("ResizePane before split: %v", err)
 	}
 
 	if _, stderr, err := drv.run(ctx, 3*time.Second, "split-window", "-h", "-t", pane.ID); err != nil {

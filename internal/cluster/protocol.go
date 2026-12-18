@@ -192,6 +192,10 @@ type ResizePaneParams struct {
 	Rows   int    `json:"rows"`
 }
 
+type RestorePaneSizeParams struct {
+	PaneID string `json:"paneId"`
+}
+
 type CaptureScreenParams struct {
 	PaneID   string `json:"paneId"`
 	Lines    int    `json:"lines,omitempty"`
