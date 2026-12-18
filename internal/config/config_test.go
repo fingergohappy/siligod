@@ -24,6 +24,9 @@ func TestHubConfigDefaultsAndEnv(t *testing.T) {
 	if cfg.ListenAddr != "100.64.0.10:7392" || !cfg.DemoMode || cfg.EventRetention != 5000 {
 		t.Fatalf("unexpected hub config: %+v", cfg)
 	}
+	if cfg.QuestionAnswerMode != QuestionAnswerModeNative {
+		t.Fatalf("expected default QuestionAnswerMode=%q, got %q", QuestionAnswerModeNative, cfg.QuestionAnswerMode)
+	}
 
 	pair := cfg.PairingURI()
 	u, err := url.Parse(pair)
@@ -49,6 +52,61 @@ func TestHubConfigTLSValidation(t *testing.T) {
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error when only tls-cert is set")
+	}
+}
+
+func TestHubConfigQuestionAnswerMode(t *testing.T) {
+	// Default (unset) -> native
+	t.Setenv("SILIGOD_QUESTION_ANSWER_MODE", "")
+	cfg := LoadHubFromEnv()
+	if cfg.QuestionAnswerMode != QuestionAnswerModeNative {
+		t.Fatalf("expected default %q, got %q", QuestionAnswerModeNative, cfg.QuestionAnswerMode)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid default config, got %v", err)
+	}
+	if cfg.EffectiveQuestionAnswerMode() != QuestionAnswerModeNative {
+		t.Fatalf("expected effective %q, got %q", QuestionAnswerModeNative, cfg.EffectiveQuestionAnswerMode())
+	}
+
+	// Explicit escape
+	t.Setenv("SILIGOD_QUESTION_ANSWER_MODE", "escape")
+	cfg = LoadHubFromEnv()
+	if cfg.QuestionAnswerMode != QuestionAnswerModeEscape || cfg.EffectiveQuestionAnswerMode() != QuestionAnswerModeEscape {
+		t.Fatalf("expected escape mode, got raw=%q eff=%q", cfg.QuestionAnswerMode, cfg.EffectiveQuestionAnswerMode())
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid escape config, got %v", err)
+	}
+
+	// Uppercase / padded ESCAPE normalization
+	t.Setenv("SILIGOD_QUESTION_ANSWER_MODE", "  ESCAPE  ")
+	cfg = LoadHubFromEnv()
+	if cfg.QuestionAnswerMode != QuestionAnswerModeEscape {
+		t.Fatalf("expected normalized escape, got %q", cfg.QuestionAnswerMode)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid normalized escape config, got %v", err)
+	}
+
+	// Invalid mode rejected
+	t.Setenv("SILIGOD_QUESTION_ANSWER_MODE", "invalid")
+	cfg = LoadHubFromEnv()
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected validation error for invalid SILIGOD_QUESTION_ANSWER_MODE")
+	}
+
+	// Empty struct literal allowed and defaults to native
+	empty := HubConfig{
+		ListenAddr:     "127.0.0.1:7392",
+		DBPath:         filepath.Join(t.TempDir(), "empty.db"),
+		EventRetention: 100,
+	}
+	if err := empty.Validate(); err != nil {
+		t.Fatalf("expected empty QuestionAnswerMode to validate, got %v", err)
+	}
+	if empty.EffectiveQuestionAnswerMode() != QuestionAnswerModeNative {
+		t.Fatalf("expected empty mode to default to native, got %q", empty.EffectiveQuestionAnswerMode())
 	}
 }
 

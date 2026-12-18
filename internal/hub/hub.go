@@ -113,9 +113,11 @@ type Hub struct {
 	recentInjected  map[string][]injectedPromptEcho
 	liveActivity    map[string]liveActivityTrack
 	historyMu       sync.Mutex
-	queueMu          sync.Mutex
-	lastAutoDrainAt  map[string]time.Time
-	idleScreenStreak map[string]int
+	queueMu            sync.Mutex
+	lastAutoDrainAt    map[string]time.Time
+	idleScreenStreak   map[string]int
+	questionAnswerMode string
+	questionTimings    questionAnswerTimings
 }
 
 // New constructs a Hub backed by st.
@@ -154,8 +156,10 @@ func New(st *store.Store, machineID string) *Hub {
 		historyEmptyAt:  make(map[string]time.Time),
 		recentInjected:  make(map[string][]injectedPromptEcho),
 		liveActivity:     make(map[string]liveActivityTrack),
-		lastAutoDrainAt:  make(map[string]time.Time),
-		idleScreenStreak: make(map[string]int),
+		lastAutoDrainAt:    make(map[string]time.Time),
+		idleScreenStreak:   make(map[string]int),
+		questionAnswerMode: config.QuestionAnswerModeNative,
+		questionTimings:    defaultQuestionAnswerTimings(),
 	}
 	return h
 }
@@ -1486,21 +1490,7 @@ func (h *Hub) SubmitAnswer(ctx context.Context, sessionID string, req protocol.A
 		}
 		_ = h.injectLiveKeys(ctx, sess, keys, "")
 	} else if h.hasLiveTarget() && sess.PaneID != "" {
-		if answerText := formatQuestionAnswerText(q, req.Answers); answerText != "" {
-			escCount := 1
-			if prov := h.getProvider(sess.Provider); prov != nil {
-				escCount = prov.DismissQuestionEscCount(len(q.Questions))
-			}
-			for i := 0; i < escCount; i++ {
-				_ = h.injectLiveKeys(ctx, sess, []string{"Escape"}, "")
-				if i+1 < escCount {
-					time.Sleep(120 * time.Millisecond)
-				}
-			}
-			time.Sleep(250 * time.Millisecond)
-			_ = h.injectLivePrompt(ctx, sess, answerText, protocol.DeliveryAuto)
-			h.recordInjectedEcho(sess.ID, answerText)
-		}
+		h.deliverQuestionAnswer(ctx, sess, q, req.Answers)
 	}
 
 	ts := nowUTC()

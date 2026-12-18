@@ -256,6 +256,7 @@ tailscale ip -4
 | `SILIGOD_HUB_URL` | `--hub`（`node`） | `""` | Hub WebSocket 地址（`ws://` 或 `wss://.../ws/node`） |
 | `SILIGOD_NODE_ID` | `--id`（`node`） | 本机主机名 | 远端节点标识 |
 | `SILIGOD_LAUNCHERS_FILE` | `--launchers-file` | `~/.config/siligod/launchers.json` | 自定义 Agent 启动预设 JSON 文件（热加载免重启） |
+| `SILIGOD_QUESTION_ANSWER_MODE` | `--question-answer-mode` | `native` | 交互式问题卡片作答策略：`native`（优先原生 TUI 按键选中提交，异常自动回退 `escape`）或 `escape`（`Esc` 关弹窗后文本注入） |
 
 ### 自定义 Agent 启动预设（`launchers.json`）
 

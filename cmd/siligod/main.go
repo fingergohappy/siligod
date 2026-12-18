@@ -117,10 +117,12 @@ func runHub(args []string) error {
 	fs.StringVar(&cfg.PublicURL, "public-url", cfg.PublicURL, "Public or Tailscale URL for pairing QR URI")
 	fs.StringVar(&cfg.MachineID, "machine-id", cfg.MachineID, "Hub machine identifier")
 	fs.StringVar(&cfg.LaunchersFile, "launchers-file", cfg.LaunchersFile, "Path to custom agent launch presets JSON file")
+	fs.StringVar(&cfg.QuestionAnswerMode, "question-answer-mode", cfg.QuestionAnswerMode, "How to submit ask_question answers to agent TUI: native or escape")
 	fs.BoolVar(&cfg.DemoMode, "demo", cfg.DemoMode, "Seed demo machines, sessions, approvals, questions, and diffs")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	cfg.QuestionAnswerMode = strings.ToLower(strings.TrimSpace(cfg.QuestionAnswerMode))
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -136,6 +138,8 @@ func runHub(args []string) error {
 
 	h := hub.New(st, cfg.MachineID)
 	h.SetLaunchersFile(cfg.LaunchersFile)
+	h.SetQuestionAnswerMode(cfg.EffectiveQuestionAnswerMode())
+	log.Printf("question answer mode: %s", h.QuestionAnswerMode())
 
 	// Configure optional push notifiers (direct APNs, official Push Relay, Bark fallback).
 	var pushBackends []push.Notifier

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fingergohappy/siligod/internal/config"
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/proc"
 	"github.com/fingergohappy/siligod/internal/protocol"
@@ -35,9 +36,10 @@ type spyMux struct {
 	resizedTo     [][2]int
 	restoredPanes []string
 	killedPanes   []string
-	killedSess   []string
-	streamStarts atomic.Int32
-	streamStops  atomic.Int32
+	killedSess    []string
+	captureFn     func(paneID string, lines int, keepANSI bool) (string, error)
+	streamStarts  atomic.Int32
+	streamStops   atomic.Int32
 }
 
 func (s *spyMux) ListPanes(_ context.Context) ([]mux.PaneInfo, error) {
@@ -102,6 +104,16 @@ func (s *spyMux) CaptureTerminalSnapshot(_ context.Context, paneID string) (mux.
 		Snapshot: true,
 		TS:       time.Now().UTC(),
 	}, nil
+}
+
+func (s *spyMux) CapturePane(_ context.Context, paneID string, lines int, keepANSI bool) (string, error) {
+	s.mu.Lock()
+	fn := s.captureFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(paneID, lines, keepANSI)
+	}
+	return "", nil
 }
 
 func (s *spyMux) ResizePane(_ context.Context, _ string, cols, rows int) error {
@@ -1680,7 +1692,26 @@ func TestAgyAskQuestionSubmitAndTerminalAutoResolve(t *testing.T) {
 			{ID: "%2", Session: "ios", Window: 1, Index: 1, ForegroundCmd: "agy", Cwd: "/tmp/ios"},
 		},
 	}
+	sm.captureFn = func(_ string, _ int, _ bool) (string, error) {
+		sm.mu.Lock()
+		sent := append([]string(nil), sm.sentKeys...)
+		sm.mu.Unlock()
+		for _, k := range sent {
+			if strings.HasSuffix(k, ":Enter") {
+				return "? 选项卡片渲染怎么样？\n> 渲染完美\n⢿  Working...", nil
+			}
+		}
+		return "? 选项卡片渲染怎么样？\n1. 渲染完美\n2. 还要微调\nEsc to skip", nil
+	}
 	h := New(st, "fedora")
+	h.questionTimings = questionAnswerTimings{
+		keyDelay:        time.Millisecond,
+		questionDelay:   time.Millisecond,
+		otherInputDelay: time.Millisecond,
+		verifyDelay:     time.Millisecond,
+		escapeDelay:     time.Millisecond,
+		escapeSettle:    time.Millisecond,
+	}
 	h.SetMux(sm)
 	h.SetProviders(builtins.DefaultRegistry())
 
@@ -1716,7 +1747,7 @@ func TestAgyAskQuestionSubmitAndTerminalAutoResolve(t *testing.T) {
 		t.Fatalf("expected session status=waiting, got %s", boot.Sessions[0].Status)
 	}
 
-	// 2. SubmitAnswer sends Escape + structured answer text to tmux pane and updates Timeline status.
+	// 2. SubmitAnswer uses native mode by default: sends Enter for option index 0 (no Escape / fallback text) and updates Timeline status.
 	ansResp, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
 		AskID: askID,
 		Answers: map[string]protocol.QuestionAnswer{
@@ -1733,11 +1764,11 @@ func TestAgyAskQuestionSubmitAndTerminalAutoResolve(t *testing.T) {
 	gotKeys := append([]string(nil), sm.sentKeys...)
 	gotText := append([]string(nil), sm.sentText...)
 	sm.mu.Unlock()
-	if len(gotKeys) == 0 || !strings.Contains(strings.Join(gotKeys, ","), "Escape") {
-		t.Fatalf("expected Escape sent to dismiss ask_question TUI, got keys=%v", gotKeys)
+	if strings.Join(gotKeys, ",") != "%2:Enter" {
+		t.Fatalf("expected native Enter only for option 0, got keys=%v", gotKeys)
 	}
-	if len(gotText) == 0 || !strings.Contains(gotText[len(gotText)-1], "渲染完美") {
-		t.Fatalf("expected structured answer containing '渲染完美' sent to pane, got text=%v", gotText)
+	if len(gotText) != 0 {
+		t.Fatalf("expected no fallback text when native succeeded, got text=%v", gotText)
 	}
 	tl, err := h.Timeline(ctx, sid, "", 20)
 	if err != nil {
@@ -1782,5 +1813,325 @@ func TestAgyAskQuestionSubmitAndTerminalAutoResolve(t *testing.T) {
 	}
 	if !foundResolved {
 		t.Fatalf("expected timeline q2 refreshed to resolved_terminal")
+	}
+}
+
+func fastQuestionTimings() questionAnswerTimings {
+	return questionAnswerTimings{
+		keyDelay:        time.Millisecond,
+		questionDelay:   time.Millisecond,
+		otherInputDelay: time.Millisecond,
+		verifyDelay:     time.Millisecond,
+		escapeDelay:     time.Millisecond,
+		escapeSettle:    time.Millisecond,
+	}
+}
+
+func newQuestionTestHub(t *testing.T, prov protocol.ProviderID, cmd string) (*Hub, *spyMux, string) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "qtest.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sm := &spyMux{
+		panes: []mux.PaneInfo{
+			{ID: "%2", Session: "ios", Window: 1, Index: 1, ForegroundCmd: cmd, Cwd: "/tmp/ios"},
+		},
+	}
+	h := New(st, "fedora")
+	h.questionTimings = fastQuestionTimings()
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	sess := protocol.AgentSession{
+		ID:        "sess-fedora-2",
+		Title:     "qtest",
+		Provider:  prov,
+		MachineID: "fedora",
+		PaneID:    "%2",
+		Status:    protocol.StatusIdle,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, sess); err != nil {
+		t.Fatalf("upsert session: %v", err)
+	}
+	return h, sm, sess.ID
+}
+
+func TestQuestionAnswerNativeSingleMultiAndCustomOther(t *testing.T) {
+	ctx := context.Background()
+	h, sm, sid := newQuestionTestHub(t, protocol.ProviderAgy, "agy")
+
+	resetSpy := func(openScreen, closedScreen string, closeAfterKeys int) {
+		sm.mu.Lock()
+		sm.sentKeys = nil
+		sm.sentText = nil
+		sm.captureFn = func(_ string, _ int, _ bool) (string, error) {
+			sm.mu.Lock()
+			n := len(sm.sentKeys)
+			sm.mu.Unlock()
+			if n >= closeAfterKeys {
+				return closedScreen, nil
+			}
+			return openScreen, nil
+		}
+		sm.mu.Unlock()
+	}
+
+	// 1. Single-select option index 1 -> Down, Enter (no Escape, no fallback text).
+	qSingle := []protocol.PromptQuestion{{
+		ID:       "q1",
+		Question: "选择方案",
+		Options: []protocol.PromptQuestionOption{
+			{ID: "a", Label: "方案A"},
+			{ID: "b", Label: "方案B"},
+		},
+	}}
+	resetSpy("? 选择方案\n1. 方案A\n2. 方案B\nEsc to skip", "? 选择方案\n> 方案B\n⢿  Working...", 2)
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "选择方案", Questions: qSingle}})
+	boot, _ := h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID:   boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{"q1": {SelectedIDs: []string{"b"}}},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer single: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys := strings.Join(sm.sentKeys, ",")
+	gotText := append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if gotKeys != "%2:Down,%2:Enter" {
+		t.Fatalf("single-select expected Down,Enter, got %s", gotKeys)
+	}
+	if len(gotText) != 0 {
+		t.Fatalf("single-select expected no text, got %v", gotText)
+	}
+
+	// 2. Multi-select unsorted [c, a] -> sorted indices [0, 2] -> Space, Down, Down, Space, Enter.
+	qMulti := []protocol.PromptQuestion{{
+		ID:          "q1",
+		Question:    "多选功能",
+		MultiSelect: true,
+		Options: []protocol.PromptQuestionOption{
+			{ID: "a", Label: "功能A"},
+			{ID: "b", Label: "功能B"},
+			{ID: "c", Label: "功能C"},
+		},
+	}}
+	resetSpy("? 多选功能\n[ ] 功能A\n[ ] 功能B\n[ ] 功能C\nSpace to toggle", "? 多选功能\n> 功能A, 功能C\n⢿  Working...", 5)
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "多选功能", Questions: qMulti}})
+	boot, _ = h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID:   boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{"q1": {SelectedIDs: []string{"c", "a"}}},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer multi: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys = strings.Join(sm.sentKeys, ",")
+	gotText = append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if gotKeys != "%2:Space,%2:Down,%2:Down,%2:Space,%2:Enter" {
+		t.Fatalf("multi-select expected Space,Down,Down,Space,Enter, got %s", gotKeys)
+	}
+	if len(gotText) != 0 {
+		t.Fatalf("multi-select expected no fallback text, got %v", gotText)
+	}
+
+	// 3. Single-select custom Other (2 preset options) -> Down, Down, Enter + text "自定义方案", no Escape.
+	resetSpy("? 选择方案\n1. 方案A\n2. 方案B\n3. Other\nEsc to skip", "? 选择方案\n> 自定义方案\n⢿  Working...", 3)
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "选择方案", Questions: qSingle}})
+	boot, _ = h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID:   boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{"q1": {CustomText: "自定义方案"}},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer custom Other: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys = strings.Join(sm.sentKeys, ",")
+	gotText = append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if gotKeys != "%2:Down,%2:Down,%2:Enter" {
+		t.Fatalf("custom Other expected Down,Down,Enter, got %s", gotKeys)
+	}
+	if len(gotText) != 1 || gotText[0] != "%2:自定义方案" {
+		t.Fatalf("custom Other expected text %%2:自定义方案, got %v", gotText)
+	}
+
+	// 4. Multi-question (2 questions) -> Q1 keys then Q2 keys without Escape.
+	qPair := []protocol.PromptQuestion{
+		{
+			ID:       "q1",
+			Question: "第一题",
+			Options: []protocol.PromptQuestionOption{
+				{ID: "1a", Label: "一A"},
+				{ID: "1b", Label: "一B"},
+			},
+		},
+		{
+			ID:       "q2",
+			Question: "第二题",
+			Options: []protocol.PromptQuestionOption{
+				{ID: "2a", Label: "二A"},
+				{ID: "2b", Label: "二B"},
+			},
+		},
+	}
+	resetSpy("? 第一题\n1. 一A\n2. 一B\nEsc to skip", "? 第二题\n> 二A\n⢿  Working...", 3)
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "两题", Questions: qPair}})
+	boot, _ = h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID: boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{
+			"q1": {SelectedIDs: []string{"1b"}},
+			"q2": {SelectedIDs: []string{"2a"}},
+		},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer multi-question: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys = strings.Join(sm.sentKeys, ",")
+	gotText = append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if gotKeys != "%2:Down,%2:Enter,%2:Enter" {
+		t.Fatalf("multi-question expected Down,Enter,Enter, got %s", gotKeys)
+	}
+	if len(gotText) != 0 {
+		t.Fatalf("multi-question expected no fallback text, got %v", gotText)
+	}
+}
+
+func TestQuestionAnswerNativeVerifyFailureAutoFallback(t *testing.T) {
+	ctx := context.Background()
+	h, sm, sid := newQuestionTestHub(t, protocol.ProviderAgy, "agy")
+
+	qs := []protocol.PromptQuestion{{
+		ID:       "q1",
+		Question: "请选择",
+		Options: []protocol.PromptQuestionOption{
+			{ID: "a", Label: "选项A"},
+			{ID: "b", Label: "选项B"},
+		},
+	}}
+
+	// Subcase A: captureFn keeps returning open menu ("Esc to skip") -> auto-fallback to Escape + structured text.
+	sm.mu.Lock()
+	sm.captureFn = func(_ string, _ int, _ bool) (string, error) {
+		return "? 请选择\n1. 选项A\n2. 选项B\nEsc to skip", nil
+	}
+	sm.mu.Unlock()
+
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "请选择", Questions: qs}})
+	boot, _ := h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID:   boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{"q1": {SelectedIDs: []string{"b"}}},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer verify-fail: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys := strings.Join(sm.sentKeys, ",")
+	gotText := append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if !strings.HasPrefix(gotKeys, "%2:Down,%2:Enter") || !strings.Contains(gotKeys, "%2:Escape") {
+		t.Fatalf("expected native keys followed by Escape fallback, got keys=%s", gotKeys)
+	}
+	if len(gotText) == 0 || !strings.Contains(gotText[len(gotText)-1], "选项B") {
+		t.Fatalf("expected fallback structured text containing '选项B', got %v", gotText)
+	}
+
+	// Subcase B: unchanged screen with "Esc to cancel" footer (regression test for DetectScreenActivity pitfall).
+	sm.mu.Lock()
+	sm.sentKeys = nil
+	sm.sentText = nil
+	sm.captureFn = func(_ string, _ int, _ bool) (string, error) {
+		return "? 请选择\n1. 选项A\n2. 选项B\nEsc to cancel", nil
+	}
+	sm.mu.Unlock()
+
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "请选择", Questions: qs}})
+	boot, _ = h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID:   boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{"q1": {SelectedIDs: []string{"a"}}},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer esc-to-cancel: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys = strings.Join(sm.sentKeys, ",")
+	gotText = append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if !strings.Contains(gotKeys, "%2:Escape") {
+		t.Fatalf("expected Escape fallback when screen stays on 'Esc to cancel' dialog, got keys=%s", gotKeys)
+	}
+	if len(gotText) == 0 || !strings.Contains(gotText[len(gotText)-1], "选项A") {
+		t.Fatalf("expected fallback text containing '选项A', got %v", gotText)
+	}
+
+	// Subcase C: preset selection + custom note -> skips native keys directly and uses Escape + text.
+	sm.mu.Lock()
+	sm.sentKeys = nil
+	sm.sentText = nil
+	sm.captureFn = nil
+	sm.mu.Unlock()
+
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "请选择", Questions: qs}})
+	boot, _ = h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID: boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{
+			"q1": {SelectedIDs: []string{"b"}, CustomText: "顺便加日志"},
+		},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer preset+note: %v", err)
+	}
+	sm.mu.Lock()
+	gotKeys = strings.Join(sm.sentKeys, ",")
+	gotText = append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if strings.Contains(gotKeys, "Down") || strings.Contains(gotKeys, "Space") || !strings.Contains(gotKeys, "%2:Escape") {
+		t.Fatalf("expected direct Escape fallback without Down/Space for preset+customNote, got keys=%s", gotKeys)
+	}
+	if len(gotText) == 0 || !strings.Contains(gotText[len(gotText)-1], "选项B") || !strings.Contains(gotText[len(gotText)-1], "顺便加日志") {
+		t.Fatalf("expected structured text with both option and custom note, got %v", gotText)
+	}
+}
+
+func TestQuestionAnswerExplicitEscapeMode(t *testing.T) {
+	ctx := context.Background()
+	h, sm, sid := newQuestionTestHub(t, protocol.ProviderAgy, "agy")
+	h.SetQuestionAnswerMode(config.QuestionAnswerModeEscape)
+
+	qs := []protocol.PromptQuestion{{
+		ID:       "q1",
+		Question: "请选择",
+		Options: []protocol.PromptQuestionOption{
+			{ID: "a", Label: "选项A"},
+			{ID: "b", Label: "选项B"},
+		},
+	}}
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "请选择", Questions: qs}})
+	boot, _ := h.Bootstrap(ctx)
+	if _, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID:   boot.PendingQuestions[0].AskID,
+		Answers: map[string]protocol.QuestionAnswer{"q1": {SelectedIDs: []string{"b"}}},
+	}); err != nil {
+		t.Fatalf("SubmitAnswer escape mode: %v", err)
+	}
+
+	sm.mu.Lock()
+	gotKeys := strings.Join(sm.sentKeys, ",")
+	gotText := append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if gotKeys != "%2:Escape" {
+		t.Fatalf("expected only Escape in escape mode, got keys=%s", gotKeys)
+	}
+	if len(gotText) != 1 || !strings.Contains(gotText[0], "选项B") {
+		t.Fatalf("expected structured answer containing '选项B', got %v", gotText)
 	}
 }

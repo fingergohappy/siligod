@@ -256,6 +256,7 @@ All Hub and Node settings can be configured via environment variables (`~/.confi
 | `SILIGOD_HUB_URL` | `--hub` (`node`) | `""` | Hub WebSocket URL (`ws://` or `wss://.../ws/node`) |
 | `SILIGOD_NODE_ID` | `--id` (`node`) | Local hostname | Remote node identifier |
 | `SILIGOD_LAUNCHERS_FILE` | `--launchers-file` | `~/.config/siligod/launchers.json` | Custom agent launch presets JSON file (hot-reloaded) |
+| `SILIGOD_QUESTION_ANSWER_MODE` | `--question-answer-mode` | `native` | Interactive `ask_question` submission strategy: `native` (TUI keystrokes with auto-fallback to `escape`) or `escape` (dismiss with Esc + text prompt) |
 
 ### Custom Agent Launch Presets (`launchers.json`)
 

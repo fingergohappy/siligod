@@ -10,27 +10,34 @@ import (
 	"strings"
 )
 
+// Question answer submission modes for interactive agent prompts.
+const (
+	QuestionAnswerModeNative = "native"
+	QuestionAnswerModeEscape = "escape"
+)
+
 // HubConfig holds runtime configuration for `siligod hub`.
 type HubConfig struct {
-	ListenAddr     string
-	HookListenAddr string
-	AuthToken      string
-	HookSecret     string
-	ClusterSecret  string
-	DBPath         string
-	TLSCertFile    string
-	TLSKeyFile     string
-	EventRetention int
-	DemoMode       bool
-	MachineID      string
-	PublicURL      string
-	APNsKeyPath    string
-	APNsKeyID      string
-	APNsTeamID     string
-	APNsBundleID   string
-	PushRelayURL   string
-	PushRelayToken string
-	LaunchersFile  string
+	ListenAddr         string
+	HookListenAddr     string
+	AuthToken          string
+	HookSecret         string
+	ClusterSecret      string
+	DBPath             string
+	TLSCertFile        string
+	TLSKeyFile         string
+	EventRetention     int
+	DemoMode           bool
+	MachineID          string
+	PublicURL          string
+	APNsKeyPath        string
+	APNsKeyID          string
+	APNsTeamID         string
+	APNsBundleID       string
+	PushRelayURL       string
+	PushRelayToken     string
+	LaunchersFile      string
+	QuestionAnswerMode string
 }
 
 // NodeConfig holds runtime configuration for `siligod node`.
@@ -93,9 +100,10 @@ func LoadHubFromEnv() HubConfig {
 		APNsKeyID:      strings.TrimSpace(os.Getenv("SILIGOD_APNS_KEY_ID")),
 		APNsTeamID:     strings.TrimSpace(os.Getenv("SILIGOD_APNS_TEAM_ID")),
 		APNsBundleID:   strings.TrimSpace(os.Getenv("SILIGOD_APNS_BUNDLE_ID")),
-		PushRelayURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_URL")), "/"),
-		PushRelayToken: strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_TOKEN")),
-		LaunchersFile:  DefaultLaunchersPath(),
+		PushRelayURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_URL")), "/"),
+		PushRelayToken:     strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_TOKEN")),
+		LaunchersFile:      DefaultLaunchersPath(),
+		QuestionAnswerMode: strings.ToLower(envOr("SILIGOD_QUESTION_ANSWER_MODE", QuestionAnswerModeNative)),
 	}
 }
 
@@ -113,7 +121,21 @@ func (c HubConfig) Validate() error {
 	if c.EventRetention <= 0 {
 		return errors.New("event retention must be positive")
 	}
+	switch strings.ToLower(strings.TrimSpace(c.QuestionAnswerMode)) {
+	case "", QuestionAnswerModeNative, QuestionAnswerModeEscape:
+	default:
+		return fmt.Errorf("question-answer-mode must be %q or %q, got %q",
+			QuestionAnswerModeNative, QuestionAnswerModeEscape, c.QuestionAnswerMode)
+	}
 	return nil
+}
+
+// EffectiveQuestionAnswerMode returns the normalized question answer mode, defaulting to native.
+func (c HubConfig) EffectiveQuestionAnswerMode() string {
+	if strings.ToLower(strings.TrimSpace(c.QuestionAnswerMode)) == QuestionAnswerModeEscape {
+		return QuestionAnswerModeEscape
+	}
+	return QuestionAnswerModeNative
 }
 
 // TLSEnabled reports whether native TLS termination is configured.
