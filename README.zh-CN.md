@@ -149,6 +149,91 @@ siligod node \
 
 ---
 
+## Tailscale 远程连接指南
+
+如果希望在出门使用 5G 流量或外部 Wi-Fi 时远程连接家/公司的 `siligod hub`，且无需配置公网 IP 或路由器端口转发，推荐使用 [Tailscale](https://tailscale.com/) 组建加密内网。
+
+### 1. 服务端与手机端安装并登录同一账号
+
+在运行 `siligod hub` 的机器和 iPhone / iPad 上安装 Tailscale，并登录**同一个 Tailscale 账号**：
+
+- **Linux（Ubuntu / Debian / Fedora）**：
+  ```bash
+  curl -fsSL https://tailscale.com/install.sh | sh
+  sudo tailscale up
+  ```
+- **macOS**：在 Mac App Store 安装 Tailscale，或执行 `brew install --cask tailscale` 后登录。
+- **iPhone / iPad**：在 App Store 安装 **Tailscale** 并登录。
+
+### 2. 获取 Hub 所在机器的 Tailscale IP
+
+在运行 `siligod hub` 的机器终端执行：
+
+```bash
+tailscale ip -4
+# 示例输出：100.64.0.10
+```
+
+### 3. 安全启动 `siligod hub`
+
+按需任选以下一种监听方式：
+
+- **方式 A：局域网 + Tailscale 双通（使用 `systemd --user` / `launchd` 开机自启时推荐）**
+  监听 `0.0.0.0:7392`（或在 `~/.config/siligod/env` 中设置 `SILIGOD_LISTEN=0.0.0.0:7392`），可避免开机自启时 `tailscale0` 网卡尚未就绪导致绑定失败：
+  ```bash
+  siligod hub \
+    --listen 0.0.0.0:7392 \
+    --token <你的访问密码> \
+    --machine-id my-linux
+  ```
+  如果 Linux 宿主机开启了防火墙，请放行 `tailscale0` 接口上的 `7392` 端口：
+  ```bash
+  # Ubuntu / Debian (ufw)
+  sudo ufw allow in on tailscale0 to any port 7392 proto tcp
+
+  # Fedora / RHEL (firewalld)
+  sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent
+  sudo firewall-cmd --reload
+  ```
+- **方式 B：仅限 Tailscale 访问（对局域网与公网完全不可见）**
+  直接绑定到你的 Tailscale IPv4 地址：
+  ```bash
+  siligod hub \
+    --listen 100.64.0.10:7392 \
+    --token <你的访问密码> \
+    --machine-id my-linux
+  ```
+  > 提示：若配置了开机自启用户服务，更推荐“方式 A + 防火墙仅放行 `tailscale0`”，避免系统重启时因 `tailscale0` 尚未启动而绑定失败。
+
+### 4. 在 SiliGo iOS 上远程连接
+
+1. 在 iPhone / iPad 上打开 **Tailscale** 开关（5G 或任意外部 Wi-Fi 均可）。
+2. 打开 **SiliGo**，填写两项即可直连：
+   - **服务器地址**：`100.64.0.10`（会自动补全 `http://` 与默认端口 `:7392`）
+   - **访问密码**：`<你的访问密码>`
+
+> 即使填写 `http://`，经由 Tailscale 传输的全部流量也已经过 WireGuard 端到端加密。
+
+### 5. 进阶可选：MagicDNS HTTPS 与跨网多机集群
+
+- **通过 `tailscale serve` 开启 MagicDNS HTTPS**：
+  在 Tailscale 控制台开启 **MagicDNS** 与 **HTTPS Certificates** 后，保持 `siligod hub` 仅监听本机 `127.0.0.1:7392`，再执行：
+  ```bash
+  tailscale serve --bg --https=7392 http://127.0.0.1:7392
+  ```
+  随后在 SiliGo 服务器地址中填写 `https://<machine>.<tailnet>.ts.net:7392` 即可。
+
+- **跨网络接入更多机器（`siligod node`）**：
+  同一 Tailscale 网络下的其他 Linux / macOS 机器可直接通过 Hub 的 Tailscale IP 加入集群：
+  ```bash
+  siligod node \
+    --hub ws://100.64.0.10:7392/ws/node \
+    --id mac-mini \
+    --secret <集群密钥>
+  ```
+
+---
+
 ## 配置速查表
 
 所有配置均支持通过环境变量（`~/.config/siligod/env`）或命令行参数传入（命令行参数优先级高于环境变量）：

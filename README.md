@@ -149,6 +149,91 @@ siligod node \
 
 ---
 
+## Remote Access with Tailscale
+
+To connect to your `siligod hub` from outside your LAN (over 5G / cellular / remote Wi-Fi) without opening public router ports, we recommend [Tailscale](https://tailscale.com/).
+
+### 1. Install & Sign In on Both Devices
+
+Sign in with the **same Tailscale account** on your Hub machine and your iPhone/iPad:
+
+- **Linux (Ubuntu / Debian / Fedora)**:
+  ```bash
+  curl -fsSL https://tailscale.com/install.sh | sh
+  sudo tailscale up
+  ```
+- **macOS**: Install from the Mac App Store or `brew install --cask tailscale`, then sign in.
+- **iPhone / iPad**: Install **Tailscale** from the iOS App Store and sign in.
+
+### 2. Find Your Hub's Tailscale IP
+
+On the machine running `siligod hub`:
+
+```bash
+tailscale ip -4
+# Example output: 100.64.0.10
+```
+
+### 3. Bind `siligod hub` Safely
+
+Choose one of the following listen modes:
+
+- **Option A — LAN + Tailscale (Recommended for `systemd --user` / `launchd` auto-start)**:
+  Listen on `0.0.0.0:7392` (or set `SILIGOD_LISTEN=0.0.0.0:7392` in `~/.config/siligod/env`) so boot-time services never race against the `tailscale0` interface coming up:
+  ```bash
+  siligod hub \
+    --listen 0.0.0.0:7392 \
+    --token <your-password> \
+    --machine-id my-linux
+  ```
+  If your Linux host runs a firewall, allow port `7392` on `tailscale0`:
+  ```bash
+  # Ubuntu / Debian (ufw)
+  sudo ufw allow in on tailscale0 to any port 7392 proto tcp
+
+  # Fedora / RHEL (firewalld)
+  sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent
+  sudo firewall-cmd --reload
+  ```
+- **Option B — Tailscale-only (Zero LAN / public exposure)**:
+  Bind directly to your Tailscale IPv4 address:
+  ```bash
+  siligod hub \
+    --listen 100.64.0.10:7392 \
+    --token <your-password> \
+    --machine-id my-linux
+  ```
+  > Note: If you run `siligod` as an auto-starting user service on boot, prefer Option A + firewall rules to avoid bind failures before `tailscale0` is ready.
+
+### 4. Connect from SiliGo iOS
+
+1. Turn **Tailscale** ON on your iPhone/iPad (works over 5G or any external Wi-Fi).
+2. Open **SiliGo** and enter:
+   - **Server Address**: `100.64.0.10` (`http://` and `:7392` are auto-completed)
+   - **Access Password**: `<your-password>`
+
+> Traffic over Tailscale is already end-to-end encrypted by WireGuard, even when connecting with plain `http://`.
+
+### 5. Optional: HTTPS via MagicDNS & Multi-Machine Cluster
+
+- **HTTPS with `tailscale serve` (MagicDNS)**:
+  Enable **MagicDNS** and **HTTPS Certificates** in your Tailscale Admin Console, keep `siligod hub` bound to `127.0.0.1:7392`, and expose it with:
+  ```bash
+  tailscale serve --bg --https=7392 http://127.0.0.1:7392
+  ```
+  Then enter `https://<machine>.<tailnet>.ts.net:7392` as the Server Address in SiliGo.
+
+- **Multi-machine `siligod node` across networks**:
+  Any remote Linux or macOS machine on the same tailnet can join your Hub directly via its Tailscale IP:
+  ```bash
+  siligod node \
+    --hub ws://100.64.0.10:7392/ws/node \
+    --id mac-mini \
+    --secret <cluster-secret>
+  ```
+
+---
+
 ## Configuration Reference
 
 All Hub and Node settings can be configured via environment variables (`~/.config/siligod/env`) or CLI flags (flags override env vars):
