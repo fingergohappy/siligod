@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -117,7 +118,9 @@ func (r *NodeRunner) Run(ctx context.Context) error {
 			return nil
 		}
 		connectedAt := time.Now()
-		_ = r.dialAndServe(ctx)
+		if err := r.dialAndServe(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("siligod node: hub connection ended: %v (retrying in %s)", err, backoff)
+		}
 		r.stopAllTerminals()
 
 		if ctx.Err() != nil {
@@ -222,6 +225,7 @@ func (r *NodeRunner) dialAndServe(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+	log.Printf("siligod node: connected to hub %s as %s", r.opts.HubURL, r.opts.NodeID)
 	conn.SetReadLimit(MaxWSPayloadSize)
 
 	connCtx, cancel := context.WithCancel(parent)
@@ -264,11 +268,12 @@ func (r *NodeRunner) dialAndServe(parent context.Context) error {
 	// Send hello immediately.
 	host, _ := os.Hostname()
 	r.sendToHub(NodeToHubFrame{
-		Type:     "hello",
-		NodeID:   r.opts.NodeID,
-		Hostname: host,
-		Platform: runtime.GOOS,
-		Arch:     runtime.GOARCH,
+		Type:        "hello",
+		NodeID:      r.opts.NodeID,
+		Hostname:    host,
+		Platform:    runtime.GOOS,
+		Arch:        runtime.GOARCH,
+		TailscaleIP: detectTailscaleIP(),
 	})
 
 	// 50s liveness watchdog breaks half-open TCP sockets after sleep/network switches.
@@ -821,4 +826,35 @@ func ensureCommonBinPaths() {
 	if changed {
 		_ = os.Setenv("PATH", strings.Join(parts, string(os.PathListSeparator)))
 	}
+}
+
+// detectTailscaleIP returns the first local IPv4 address in the Tailscale CGNAT range (100.64.0.0/10).
+func detectTailscaleIP() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+				return ip4.String()
+			}
+		}
+	}
+	return ""
 }

@@ -15,11 +15,13 @@ import (
 	"time"
 
 	"github.com/fingergohappy/siligod/internal/api"
+	"github.com/fingergohappy/siligod/internal/config"
 	"github.com/fingergohappy/siligod/internal/hub"
 	"github.com/fingergohappy/siligod/internal/protocol"
 )
 
 func runSend(args []string) error {
+	_ = config.LoadDefaultEnvFile()
 	hubURL := strings.TrimSpace(os.Getenv("SILIGOD_HUB_HTTP_URL"))
 	if hubURL == "" {
 		hubURL = strings.TrimSpace(os.Getenv("SILIGOD_PUBLIC_URL"))
@@ -279,6 +281,7 @@ func runSend(args []string) error {
 }
 
 func runAgentSession(action string, args []string) error {
+	_ = config.LoadDefaultEnvFile()
 	hubURL := strings.TrimSpace(os.Getenv("SILIGOD_HUB_HTTP_URL"))
 	if hubURL == "" {
 		hubURL = strings.TrimSpace(os.Getenv("SILIGOD_PUBLIC_URL"))

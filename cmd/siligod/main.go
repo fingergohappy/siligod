@@ -103,6 +103,7 @@ Usage:
 }
 
 func runHub(args []string) error {
+	_ = config.LoadDefaultEnvFile()
 	cfg := config.LoadHubFromEnv()
 
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
@@ -276,6 +277,7 @@ func runHub(args []string) error {
 }
 
 func runNode(args []string) error {
+	_ = config.LoadDefaultEnvFile()
 	cfg := config.LoadNodeFromEnv()
 	hookSecret := strings.TrimSpace(os.Getenv("SILIGOD_HOOK_SECRET"))
 
