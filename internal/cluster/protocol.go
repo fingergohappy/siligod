@@ -9,6 +9,7 @@ import (
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/protocol"
 	"github.com/fingergohappy/siligod/internal/provider"
+	"github.com/fingergohappy/siligod/internal/usage"
 )
 
 const (
@@ -149,8 +150,9 @@ type RemoteDetectedPane struct {
 	CtxPct             *int   `json:"ctxPct,omitempty"`
 	QuotaText          string `json:"quotaText,omitempty"`
 	QuotaPct           int    `json:"quotaPct,omitempty"`
-	ScreenBusy         *bool  `json:"screenBusy,omitempty"`
-	ScreenInterrupted  bool   `json:"screenInterrupted,omitempty"`
+	ScreenBusy         *bool                           `json:"screenBusy,omitempty"`
+	ScreenInterrupted  bool                            `json:"screenInterrupted,omitempty"`
+	ScreenBackground   *usage.ScreenBackgroundSnapshot `json:"screenBackground,omitempty"`
 }
 
 type CreatePaneParams struct {
@@ -228,8 +230,9 @@ type FetchHistoryParams struct {
 }
 
 type FetchHistoryResult struct {
-	Entries []provider.ChatEntry `json:"entries"`
-	Source  string               `json:"source,omitempty"`
+	Entries         []provider.ChatEntry          `json:"entries"`
+	BackgroundTasks []protocol.BackgroundTaskItem `json:"backgroundTasks,omitempty"`
+	Source          string                        `json:"source,omitempty"`
 }
 
 type GetModelsParams struct {

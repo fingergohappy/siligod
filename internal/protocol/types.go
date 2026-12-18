@@ -101,35 +101,66 @@ type QueuedPrompt struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+// BackgroundTaskKind distinguishes background shells from subagents.
+type BackgroundTaskKind string
+
+const (
+	BackgroundTaskShell    BackgroundTaskKind = "shell"
+	BackgroundTaskSubagent BackgroundTaskKind = "subagent"
+)
+
+// BackgroundTaskStatus tracks the lifecycle state of a background shell or subagent.
+type BackgroundTaskStatus string
+
+const (
+	BackgroundTaskRunning BackgroundTaskStatus = "running"
+	BackgroundTaskDone    BackgroundTaskStatus = "done"
+	BackgroundTaskError   BackgroundTaskStatus = "error"
+)
+
+// BackgroundTaskItem describes one running or recently finished background shell or subagent.
+type BackgroundTaskItem struct {
+	ID         string               `json:"id"`
+	Kind       BackgroundTaskKind   `json:"kind"`
+	Title      string               `json:"title"`
+	Subtitle   string               `json:"subtitle,omitempty"`
+	Status     BackgroundTaskStatus `json:"status"`
+	StartedAt  string               `json:"startedAt,omitempty"`
+	FinishedAt string               `json:"finishedAt,omitempty"`
+	LogPath    string               `json:"logPath,omitempty"`
+	Detail     string               `json:"detail,omitempty"`
+}
+
 // AgentSession represents a discovered or launched coding agent session.
 type AgentSession struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	ShortTitle  string         `json:"shortTitle"`
-	TaskTitle   string         `json:"taskTitle"`
-	Provider    ProviderID     `json:"provider"`
-	MachineID   string         `json:"machineId"`
-	Branch      string         `json:"branch"`
-	PaneID      string         `json:"paneId"`
-	PaneCoord   string         `json:"paneCoord"`
-	Cwd         string         `json:"cwd"`
-	ModelID     string         `json:"modelId"`
-	ModelLabel  string         `json:"modelLabel"`
-	ModelShort  string         `json:"modelShort"`
-	Effort      string         `json:"effort"`
-	CtxPct      int            `json:"ctxPct"`
-	QuotaText   string         `json:"quotaText"`
-	QuotaPct    int            `json:"quotaPct"`
-	Status      SessionStatus  `json:"status"`
-	Attached    bool           `json:"attached"`
-	Pinned      bool           `json:"pinned"`
-	Muted       bool           `json:"muted"`
-	Preview     string         `json:"preview"`
-	UnreadCount int            `json:"unreadCount"`
-	UpdatedAt   string         `json:"updatedAt"`
-	QueuePaused     bool           `json:"queuePaused"`
-	Queue           []QueuedPrompt `json:"queue"`
-	SupportsSendNow bool           `json:"supportsSendNow"`
+	ID              string               `json:"id"`
+	Title           string               `json:"title"`
+	ShortTitle      string               `json:"shortTitle"`
+	TaskTitle       string               `json:"taskTitle"`
+	Provider        ProviderID           `json:"provider"`
+	MachineID       string               `json:"machineId"`
+	Branch          string               `json:"branch"`
+	PaneID          string               `json:"paneId"`
+	PaneCoord       string               `json:"paneCoord"`
+	Cwd             string               `json:"cwd"`
+	ModelID         string               `json:"modelId"`
+	ModelLabel      string               `json:"modelLabel"`
+	ModelShort      string               `json:"modelShort"`
+	Effort          string               `json:"effort"`
+	CtxPct          int                  `json:"ctxPct"`
+	QuotaText       string               `json:"quotaText"`
+	QuotaPct        int                  `json:"quotaPct"`
+	Status          SessionStatus        `json:"status"`
+	Attached        bool                 `json:"attached"`
+	Pinned          bool                 `json:"pinned"`
+	Muted           bool                 `json:"muted"`
+	Preview         string               `json:"preview"`
+	UnreadCount     int                  `json:"unreadCount"`
+	UpdatedAt       string               `json:"updatedAt"`
+	QueuePaused     bool                 `json:"queuePaused"`
+	Queue           []QueuedPrompt       `json:"queue"`
+	SupportsSendNow bool                 `json:"supportsSendNow"`
+	BackgroundTasks []BackgroundTaskItem `json:"backgroundTasks,omitempty"`
 }
 
 // ApprovalStatus represents the resolution state of a command approval request.

@@ -2135,3 +2135,148 @@ func TestQuestionAnswerExplicitEscapeMode(t *testing.T) {
 		t.Fatalf("expected structured answer containing '选项B', got %v", gotText)
 	}
 }
+
+func TestBackgroundTasksLiveUpsertAndTUICalibration(t *testing.T) {
+	ctx := context.Background()
+	h, sm, sid := newQuestionTestHub(t, protocol.ProviderAgy, "agy")
+
+	_, evCh, unsub := h.SubscribeEvents()
+	defer unsub()
+
+	drainUpserts := func() []protocol.AgentSession {
+		var out []protocol.AgentSession
+		for {
+			select {
+			case ev := <-evCh:
+				if ev.Type != protocol.EventSessionUpsert {
+					continue
+				}
+				var payload struct {
+					Session protocol.AgentSession `json:"session"`
+				}
+				if json.Unmarshal(ev.Payload, &payload) == nil && payload.Session.ID == sid {
+					out = append(out, payload.Session)
+				}
+			default:
+				return out
+			}
+		}
+	}
+
+	// 1. Live transcript start event via HandleChatEntries updates Bootstrap and emits session.upsert.
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{
+		{
+			Role:      "tool",
+			Text:      "run_command(pnpm dev)",
+			ToolLabel: "run_command(pnpm dev)",
+			BackgroundEvents: []provider.BackgroundTaskEvent{{
+				Action:   provider.BgActionPendingCall,
+				Kind:     protocol.BackgroundTaskShell,
+				Title:    "Start dev server",
+				Subtitle: "pnpm dev",
+				TS:       "2026-12-18T12:00:00Z",
+			}},
+		},
+		{
+			Role: "tool_result",
+			Text: "Tool is running as a background task",
+			BackgroundEvents: []provider.BackgroundTaskEvent{{
+				Action:  provider.BgActionStart,
+				ID:      "conv-1/task-1",
+				Kind:    protocol.BackgroundTaskShell,
+				Status:  protocol.BackgroundTaskRunning,
+				LogPath: "/tmp/task-1.log",
+				TS:      "2026-12-18T12:00:01Z",
+			}},
+		},
+	})
+
+	boot, err := h.Bootstrap(ctx)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if len(boot.Sessions) != 1 || len(boot.Sessions[0].BackgroundTasks) != 1 {
+		t.Fatalf("expected 1 background task in bootstrap, got %+v", boot.Sessions)
+	}
+	if got := boot.Sessions[0].BackgroundTasks[0]; got.ID != "conv-1/task-1" || got.Title != "Start dev server" || got.Status != protocol.BackgroundTaskRunning || got.LogPath != "/tmp/task-1.log" {
+		t.Fatalf("unexpected running background task: %+v", got)
+	}
+	upserts := drainUpserts()
+	if len(upserts) == 0 || len(upserts[len(upserts)-1].BackgroundTasks) != 1 {
+		t.Fatalf("expected session.upsert carrying backgroundTasks, got %+v", upserts)
+	}
+
+	// Set session idle with a known preview to verify silent bg_event finish does NOT clobber Status/Preview.
+	sess, _ := h.store.GetSession(ctx, sid)
+	sess.Status = protocol.StatusIdle
+	sess.Preview = "等待下一条指令"
+	_ = h.store.UpsertSession(ctx, sess)
+
+	// 2. Silent bg_event finish emits session.upsert while preserving Status=idle and Preview.
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{
+		Role: "bg_event",
+		TS:   "2026-12-18T12:00:12Z",
+		BackgroundEvents: []provider.BackgroundTaskEvent{{
+			Action: provider.BgActionFinish,
+			ID:     "conv-1/task-1",
+			Kind:   protocol.BackgroundTaskShell,
+			Status: protocol.BackgroundTaskDone,
+			Detail: "exit 0 · 11s",
+			TS:     "2026-12-18T12:00:12Z",
+		}},
+	}})
+	upserts = drainUpserts()
+	if len(upserts) != 1 {
+		t.Fatalf("expected 1 session.upsert for silent bg_event finish, got %d", len(upserts))
+	}
+	if upserts[0].Status != protocol.StatusIdle || upserts[0].Preview != "等待下一条指令" {
+		t.Fatalf("silent bg_event must preserve Status & Preview, got status=%s preview=%q", upserts[0].Status, upserts[0].Preview)
+	}
+	if len(upserts[0].BackgroundTasks) != 1 || upserts[0].BackgroundTasks[0].Status != protocol.BackgroundTaskDone || upserts[0].BackgroundTasks[0].Detail != "exit 0 · 11s" {
+		t.Fatalf("expected finished background task in upsert, got %+v", upserts[0].BackgroundTasks)
+	}
+
+	// 3. TUI screen backfill via SyncLocalPanes adds tui-shell-1 + tui-subagent-1 and emits session.upsert once (no churn on repeat).
+	sm.mu.Lock()
+	sm.captureFn = func(string, int, bool) (string, error) {
+		return "────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────\n  ● [02:41:19] python3 -m http.server 5179 running\n  1 subagent\n────────────────────────────────────────────────────────────\nOrchestrator (Neon) │ ctx 34%\n", nil
+	}
+	sm.mu.Unlock()
+
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes backfill: %v", err)
+	}
+	upserts = drainUpserts()
+	if len(upserts) != 1 {
+		t.Fatalf("expected 1 session.upsert after TUI backfill, got %d", len(upserts))
+	}
+	if len(upserts[0].BackgroundTasks) != 3 {
+		t.Fatalf("expected 2 TUI running + 1 finished = 3 items, got %+v", upserts[0].BackgroundTasks)
+	}
+
+	// Repeating SyncLocalPanes with identical TUI screen must NOT emit another session.upsert.
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes repeat: %v", err)
+	}
+	if repeatUpserts := drainUpserts(); len(repeatUpserts) != 0 {
+		t.Fatalf("expected 0 session.upsert on identical TUI screen, got %d", len(repeatUpserts))
+	}
+
+	// 4. Screen clears to idle -> TUI placeholders vanish immediately and emit session.upsert.
+	sm.mu.Lock()
+	sm.captureFn = func(string, int, bool) (string, error) {
+		return "────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────\nOrchestrator (Neon) │ ctx 34%\n", nil
+	}
+	sm.mu.Unlock()
+
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes clear: %v", err)
+	}
+	upserts = drainUpserts()
+	if len(upserts) != 1 {
+		t.Fatalf("expected 1 session.upsert when TUI placeholders cleared, got %d", len(upserts))
+	}
+	if len(upserts[0].BackgroundTasks) != 1 || upserts[0].BackgroundTasks[0].ID != "conv-1/task-1" {
+		t.Fatalf("expected only finished transcript task remaining, got %+v", upserts[0].BackgroundTasks)
+	}
+}

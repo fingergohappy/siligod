@@ -26,6 +26,18 @@ var (
 	cmdOutputLineRe = regexp.MustCompile(`(?i)^Command output:`)
 	errorHintRe     = regexp.MustCompile(`(?i)(Encountered error|Error:|TypeError:|SyntaxError:|FAIL\b)`)
 
+	agyBgTaskIDRe        = regexp.MustCompile(`(?i)Tool is running as a background task with task id:\s*([^\s\r\n]+)`)
+	agyBgTaskDescRe      = regexp.MustCompile(`(?im)^Task Description:\s*(.+)$`)
+	agyBgTaskLogRe       = regexp.MustCompile(`(?i)Task logs are available at:\s*(?:file://)?([^\s\r\n]+)`)
+	agyBgFinishedRe      = regexp.MustCompile(`(?i)Task id "([^"]+)" finished with result:`)
+	agyBgDurationRe      = regexp.MustCompile(`(?im)^Duration:\s*([^\r\n]+)`)
+	agyBgFinishLogRe     = regexp.MustCompile(`(?im)^Log:\s*(?:file://)?([^\s\r\n]+)`)
+	agyBgFailHintRe      = regexp.MustCompile(`(?i)(?:timed?\s*out|killed|terminated|failed|error:)`)
+	agySysMsgSplitRe     = regexp.MustCompile(`(?m)(?:^|\n)\[Message\]\s+`)
+	agySenderUUIDRe      = regexp.MustCompile(`(?i)sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s|$)`)
+	agyExactUUIDRe       = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	agyBrainPathRe       = regexp.MustCompile(`(?i)^(.*/antigravity-cli/brain/)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(/.*)$`)
+
 	agyToolArgKeys = map[string]string{
 		"run_command": "CommandLine",
 		"read_file":   "Path",
@@ -162,9 +174,15 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 			if slices.Contains(rec.TruncatedFields, "content") &&
 				(rec.Type == "PLANNER_RESPONSE" || rec.Type == "USER_INPUT") {
 				needFull[*rec.StepIndex] = struct{}{}
+			} else if slices.Contains(rec.TruncatedFields, "content") &&
+				rec.Type == "SYSTEM_MESSAGE" &&
+				strings.Contains(rec.Content, "finished with result:") &&
+				!exitCodeRe.MatchString(rec.Content) {
+				needFull[*rec.StepIndex] = struct{}{}
 			} else if slices.Contains(rec.TruncatedFields, "tool_calls") && rec.Type == "PLANNER_RESPONSE" {
 				for _, tc := range rec.ToolCalls {
-					if tc.Name == "edit_file" || tc.Name == "write_file" || tc.Name == "ask_question" {
+					if tc.Name == "edit_file" || tc.Name == "write_file" || tc.Name == "ask_question" ||
+						tc.Name == "invoke_subagent" || tc.Name == "manage_subagents" {
 						needFull[*rec.StepIndex] = struct{}{}
 						break
 					}
@@ -202,8 +220,19 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 
 		switch {
 		case rec.Type == "USER_INPUT" && rec.Source == "USER_EXPLICIT":
-			for _, req := range extractAgyUserRequests(content) {
+			reqs := extractAgyUserRequests(content)
+			for _, req := range reqs {
 				out = append(out, provider.ChatEntry{Role: "user", Text: req, TS: ts})
+			}
+			if systemMsgRe.MatchString(content) || strings.Contains(content, "finished with result:") {
+				if bgEvs := extractAgySystemBgEvents(content, ts); len(bgEvs) > 0 {
+					out = append(out, provider.ChatEntry{Role: "bg_event", BackgroundEvents: bgEvs, TS: ts})
+				}
+			}
+
+		case rec.Type == "SYSTEM_MESSAGE" && strings.TrimSpace(content) != "":
+			if bgEvs := extractAgySystemBgEvents(content, ts); len(bgEvs) > 0 {
+				out = append(out, provider.ChatEntry{Role: "bg_event", BackgroundEvents: bgEvs, TS: ts})
 			}
 
 		case rec.Type == "PLANNER_RESPONSE" && rec.Source == "MODEL":
@@ -231,17 +260,27 @@ func ParseAgyLines(lines []string, transcriptFile string) []provider.ChatEntry {
 				}
 				lbl := summarizeAgyTool(tc)
 				out = append(out, provider.ChatEntry{
-					Role:      "tool",
-					Text:      lbl,
-					ToolLabel: lbl,
-					ToolDiffs: extractAgyToolDiffs(tc),
-					TS:        ts,
+					Role:             "tool",
+					Text:             lbl,
+					ToolLabel:        lbl,
+					ToolDiffs:        extractAgyToolDiffs(tc),
+					BackgroundEvents: extractAgyToolCallBgEvents(tc, ts),
+					TS:               ts,
 				})
 			}
 
 		case rec.Type == "GENERIC" && rec.Source == "MODEL" && strings.TrimSpace(content) != "":
+			bgEvs := extractAgyGenericBgEvents(content, ts, transcriptFile)
 			if text, isErr, ok := summarizeAgyToolResult(content); ok {
-				out = append(out, provider.ChatEntry{Role: "tool_result", Text: text, IsError: isErr, TS: ts})
+				out = append(out, provider.ChatEntry{
+					Role:             "tool_result",
+					Text:             text,
+					IsError:          isErr,
+					BackgroundEvents: bgEvs,
+					TS:               ts,
+				})
+			} else if len(bgEvs) > 0 {
+				out = append(out, provider.ChatEntry{Role: "bg_event", BackgroundEvents: bgEvs, TS: ts})
 			}
 		}
 	}
@@ -397,7 +436,9 @@ func isAgyLinePending(meta agyLineMeta, hasLaterStep bool) bool {
 			if hasLaterStep {
 				return false
 			}
-			if strings.Contains(strings.ToLower(meta.Content), "running as a background task") {
+			lower := strings.ToLower(meta.Content)
+			if strings.Contains(lower, "running as a background task") ||
+				strings.Contains(lower, "created the following subagent:") {
 				return false
 			}
 			return true
@@ -630,6 +671,311 @@ func (p *Provider) FetchHistory(_ context.Context, ref provider.TranscriptRef, l
 		col.Push(e)
 	}
 	return col.Results(limit), file, nil
+}
+
+// FetchBackgroundTasks hydrates running and recently finished background shells & subagents
+// from the tail of an agy transcript file.
+func (p *Provider) FetchBackgroundTasks(_ context.Context, ref provider.TranscriptRef, env provider.EnvMap) ([]protocol.BackgroundTaskItem, error) {
+	file := ResolveAgyTranscript(ref, env)
+	if file == "" {
+		return nil, nil
+	}
+	all := ParseAgyLines(provider.ReadTailLines(file, 2000), file)
+	tracker := provider.NewBackgroundTaskTracker()
+	now := time.Now()
+	for _, e := range all {
+		for _, ev := range e.BackgroundEvents {
+			tracker.Apply(ev, now)
+		}
+	}
+	return tracker.Items(), nil
+}
+
+func extractAgyToolCallBgEvents(tc agyToolCall, ts string) []provider.BackgroundTaskEvent {
+	switch tc.Name {
+	case "run_command":
+		summary := strings.TrimSpace(unquoteAgyArg(tc.Args["toolSummary"]))
+		cmd := strings.TrimSpace(unquoteAgyArg(tc.Args["CommandLine"]))
+		if summary == "" && cmd == "" {
+			return nil
+		}
+		return []provider.BackgroundTaskEvent{{
+			Action:   provider.BgActionPendingCall,
+			Kind:     protocol.BackgroundTaskShell,
+			Title:    provider.ClipLine(summary, 80),
+			Subtitle: provider.ClipLine(cmd, 120),
+			TS:       ts,
+		}}
+
+	case "invoke_subagent":
+		role := strings.TrimSpace(unquoteAgyArg(tc.Args["Role"]))
+		typeName := strings.TrimSpace(unquoteAgyArg(tc.Args["TypeName"]))
+		return []provider.BackgroundTaskEvent{{
+			Action:   provider.BgActionPendingCall,
+			Kind:     protocol.BackgroundTaskSubagent,
+			Title:    provider.ClipLine(role, 80),
+			Subtitle: provider.ClipLine(typeName, 80),
+			TS:       ts,
+		}}
+
+	case "manage_subagents":
+		action := strings.ToLower(strings.TrimSpace(unquoteAgyArg(tc.Args["Action"])))
+		switch action {
+		case "kill_all":
+			return []provider.BackgroundTaskEvent{{
+				Action: provider.BgActionKillAllSubagents,
+				Kind:   protocol.BackgroundTaskSubagent,
+				TS:     ts,
+				Detail: "已停止",
+			}}
+		case "kill":
+			var out []provider.BackgroundTaskEvent
+			if rawIDs, ok := tc.Args["ConversationIds"]; ok && rawIDs != nil {
+				if arr, ok := provider.ParseMaybeJSON(rawIDs).([]any); ok {
+					for _, item := range arr {
+						if id := strings.TrimSpace(unquoteAgyArg(item)); id != "" {
+							out = append(out, provider.BackgroundTaskEvent{
+								Action:    provider.BgActionFinish,
+								ID:        id,
+								Kind:      protocol.BackgroundTaskSubagent,
+								Status:    protocol.BackgroundTaskDone,
+								TS:        ts,
+								Detail:    "已停止",
+								OnlyKnown: true,
+							})
+						}
+					}
+				}
+			}
+			return out
+		}
+
+	case "send_message":
+		recipient := strings.TrimSpace(unquoteAgyArg(tc.Args["Recipient"]))
+		if agyExactUUIDRe.MatchString(recipient) {
+			return []provider.BackgroundTaskEvent{{
+				Action: provider.BgActionResumeSubagent,
+				ID:     recipient,
+				Kind:   protocol.BackgroundTaskSubagent,
+				TS:     ts,
+			}}
+		}
+	}
+	return nil
+}
+
+func inferAgySubagentLogPath(transcriptFile, convID string) string {
+	if transcriptFile == "" || convID == "" {
+		return ""
+	}
+	slash := filepath.ToSlash(transcriptFile)
+	if m := agyBrainPathRe.FindStringSubmatch(slash); len(m) == 3 {
+		return filepath.FromSlash(m[1] + convID + "/.system_generated/logs/transcript.jsonl")
+	}
+	return ""
+}
+
+func extractAgyGenericBgEvents(content, ts, transcriptFile string) []provider.BackgroundTaskEvent {
+	var out []provider.BackgroundTaskEvent
+
+	// 1. Background shell started.
+	if m := agyBgTaskIDRe.FindStringSubmatch(content); len(m) == 2 {
+		taskID := strings.TrimSpace(m[1])
+		desc := ""
+		if dm := agyBgTaskDescRe.FindStringSubmatch(content); len(dm) == 2 {
+			desc = provider.ClipLine(strings.TrimSpace(dm[1]), 80)
+		}
+		logPath := ""
+		if lm := agyBgTaskLogRe.FindStringSubmatch(content); len(lm) == 2 {
+			logPath = strings.TrimRight(strings.TrimSpace(lm[1]), ".,;)")
+		}
+		if taskID != "" {
+			out = append(out, provider.BackgroundTaskEvent{
+				Action:  provider.BgActionStart,
+				ID:      taskID,
+				Kind:    protocol.BackgroundTaskShell,
+				Title:   desc,
+				Status:  protocol.BackgroundTaskRunning,
+				TS:      ts,
+				LogPath: logPath,
+			})
+		}
+	}
+
+	// 2. Subagent created.
+	const subCreatedMarker = "Created the following subagent:"
+	if idx := strings.Index(content, subCreatedMarker); idx >= 0 {
+		rest := content[idx+len(subCreatedMarker):]
+		if brace := strings.Index(rest, "{"); brace >= 0 {
+			var obj struct {
+				ConversationID string `json:"conversationId"`
+				LogAbsoluteURI string `json:"logAbsoluteUri"`
+				Role           string `json:"role"`
+				Type           string `json:"type"`
+			}
+			if err := json.NewDecoder(strings.NewReader(rest[brace:])).Decode(&obj); err == nil && strings.TrimSpace(obj.ConversationID) != "" {
+				logPath := strings.TrimPrefix(strings.TrimSpace(obj.LogAbsoluteURI), "file://")
+				if logPath == "" {
+					logPath = inferAgySubagentLogPath(transcriptFile, strings.TrimSpace(obj.ConversationID))
+				}
+				out = append(out, provider.BackgroundTaskEvent{
+					Action:   provider.BgActionStart,
+					ID:       strings.TrimSpace(obj.ConversationID),
+					Kind:     protocol.BackgroundTaskSubagent,
+					Title:    provider.ClipLine(strings.TrimSpace(obj.Role), 80),
+					Subtitle: provider.ClipLine(strings.TrimSpace(obj.Type), 80),
+					Status:   protocol.BackgroundTaskRunning,
+					TS:       ts,
+					LogPath:  logPath,
+				})
+			}
+		}
+	}
+
+	// 3. manage_subagents(list) JSON snapshot.
+	const listMarker = "active subagent(s):"
+	if idx := strings.Index(strings.ToLower(content), listMarker); idx >= 0 {
+		rest := content[idx+len(listMarker):]
+		if bracket := strings.Index(rest, "["); bracket >= 0 {
+			var list []struct {
+				ConversationID string `json:"conversationId"`
+				Role           string `json:"role"`
+				Type           string `json:"type"`
+				Transcript     string `json:"transcript"`
+				State          string `json:"state"`
+				StateDetail    string `json:"stateDetail"`
+			}
+			if err := json.NewDecoder(strings.NewReader(rest[bracket:])).Decode(&list); err == nil {
+				snap := make([]protocol.BackgroundTaskItem, 0, len(list))
+				for _, item := range list {
+					cid := strings.TrimSpace(item.ConversationID)
+					if cid == "" {
+						continue
+					}
+					st := protocol.BackgroundTaskRunning
+					switch strings.ToLower(strings.TrimSpace(item.State)) {
+					case "done", "completed", "stopped", "idle", "killed":
+						st = protocol.BackgroundTaskDone
+					case "error", "failed":
+						st = protocol.BackgroundTaskError
+					}
+					lp := strings.TrimPrefix(strings.TrimSpace(item.Transcript), "file://")
+					if lp == "" {
+						lp = inferAgySubagentLogPath(transcriptFile, cid)
+					}
+					snap = append(snap, protocol.BackgroundTaskItem{
+						ID:       cid,
+						Kind:     protocol.BackgroundTaskSubagent,
+						Title:    provider.ClipLine(strings.TrimSpace(item.Role), 80),
+						Subtitle: provider.ClipLine(strings.TrimSpace(item.Type), 80),
+						Status:   st,
+						LogPath:  lp,
+						Detail:   provider.ClipLine(strings.TrimSpace(item.StateDetail), 80),
+					})
+				}
+				out = append(out, provider.BackgroundTaskEvent{
+					Action:   provider.BgActionSnapshotSubagents,
+					Kind:     protocol.BackgroundTaskSubagent,
+					TS:       ts,
+					Snapshot: snap,
+				})
+			}
+		}
+	}
+
+	return out
+}
+
+func extractAgySystemBgEvents(content, ts string) []provider.BackgroundTaskEvent {
+	clean := strings.ReplaceAll(content, "\r\n", "\n")
+	// Split multi-message <SYSTEM_MESSAGE> payloads into individual [Message] blocks.
+	var blocks []string
+	locs := agySysMsgSplitRe.FindAllStringIndex(clean, -1)
+	if len(locs) > 0 {
+		for i, loc := range locs {
+			start := loc[0]
+			end := len(clean)
+			if i+1 < len(locs) {
+				end = locs[i+1][0]
+			}
+			blocks = append(blocks, strings.TrimSpace(clean[start:end]))
+		}
+	} else {
+		blocks = []string{strings.TrimSpace(clean)}
+	}
+
+	var out []provider.BackgroundTaskEvent
+	for _, block := range blocks {
+		if block == "" {
+			continue
+		}
+		if m := agyBgFinishedRe.FindStringSubmatch(block); len(m) == 2 {
+			taskID := strings.TrimSpace(m[1])
+			dur := ""
+			if dm := agyBgDurationRe.FindStringSubmatch(block); len(dm) == 2 {
+				dur = strings.TrimSpace(dm[1])
+			}
+			logPath := ""
+			if lm := agyBgFinishLogRe.FindStringSubmatch(block); len(lm) == 2 {
+				logPath = strings.TrimRight(strings.TrimSpace(lm[1]), ".,;)")
+			}
+			status := protocol.BackgroundTaskDone
+			detail := ""
+			if em := exitCodeRe.FindStringSubmatch(block); len(em) == 2 {
+				code, _ := strconv.Atoi(em[1])
+				if code != 0 {
+					status = protocol.BackgroundTaskError
+				}
+				if dur != "" {
+					detail = fmt.Sprintf("exit %d · %s", code, dur)
+				} else {
+					detail = fmt.Sprintf("exit %d", code)
+				}
+			} else {
+				if agyBgFailHintRe.MatchString(block) {
+					status = protocol.BackgroundTaskError
+				}
+				detail = dur
+			}
+			out = append(out, provider.BackgroundTaskEvent{
+				Action:  provider.BgActionFinish,
+				ID:      taskID,
+				Kind:    protocol.BackgroundTaskShell,
+				Status:  status,
+				TS:      ts,
+				LogPath: logPath,
+				Detail:  detail,
+			})
+			continue
+		}
+
+		// Subagent completion/reply message: sender=<uuid> (not <uuid>/task-N).
+		if sm := agySenderUUIDRe.FindStringSubmatch(block); len(sm) == 2 {
+			convID := strings.TrimSpace(sm[1])
+			detail := "已完成"
+			if idx := strings.Index(block, "content="); idx >= 0 {
+				body := strings.TrimSpace(block[idx+len("content="):])
+				body = strings.TrimSuffix(body, "</SYSTEM_MESSAGE>")
+				for _, line := range strings.Split(body, "\n") {
+					t := strings.TrimSpace(line)
+					if t != "" {
+						detail = provider.ClipLine(t, 80)
+						break
+					}
+				}
+			}
+			out = append(out, provider.BackgroundTaskEvent{
+				Action:    provider.BgActionFinish,
+				ID:        convID,
+				Kind:      protocol.BackgroundTaskSubagent,
+				Status:    protocol.BackgroundTaskDone,
+				TS:        ts,
+				Detail:    detail,
+				OnlyKnown: true,
+			})
+		}
+	}
+	return out
 }
 
 func unquoteAgyArg(v any) string {

@@ -345,7 +345,8 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 		h.liveMeta[sess.ID] = meta
 		h.mu.Unlock()
 
-		statusChanged, becameIdle := false, false
+		statusChanged, becameIdle, bgChanged := false, false, false
+		var capturedBgSnap usage.ScreenBackgroundSnapshot
 		if capper, ok := m.(mux.Capturer); ok {
 			if screen, capErr := capper.CapturePane(ctx, p.ID, 30, true); capErr == nil && screen != "" {
 				if u := usage.ParseFromScreen(screen, string(hit.ProviderID), usage.ParseOptions{}); u != nil {
@@ -379,9 +380,12 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 				}
 				busy, interrupted := usage.DetectScreenActivity(screen, string(hit.ProviderID))
 				statusChanged, becameIdle = h.reconcileScreenActivity(&sess, busy, interrupted)
+				capturedBgSnap = usage.DetectScreenBackgroundTasks(screen, string(hit.ProviderID))
+				bgChanged = h.reconcileBackgroundTasks(&sess, capturedBgSnap, time.Now())
 			}
 		}
 
+		h.populateSessionCapabilities(&sess)
 		changed := getErr != nil ||
 			sess.Branch != prevBranch ||
 			sess.ModelID != prevModel ||
@@ -390,7 +394,8 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 			sess.CtxPct != prevCtx ||
 			sess.QuotaText != prevQuota ||
 			sess.SupportsSendNow != prevSendNow ||
-			sess.Status != prevStatus
+			sess.Status != prevStatus ||
+			bgChanged
 		if err := h.store.UpsertSession(ctx, sess); err == nil && changed {
 			_, _ = h.emit(ctx, protocol.EventSessionUpsert, sess.ID, map[string]any{"session": sess})
 			if becameIdle {
@@ -446,7 +451,25 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 						m2.transcriptFallback = usedFallback
 					}
 					h.liveMeta[sess.ID] = m2
+					alreadyBgHydrated := h.bgHydrated[sess.ID]
 					h.mu.Unlock()
+
+					if tp != "" && !alreadyBgHydrated {
+						if bgProv, ok := prov.(provider.BackgroundHistoryProvider); ok {
+							bgItems, bgErr := bgProv.FetchBackgroundTasks(ctx, provider.TranscriptRef{
+								PaneID:         p.ID,
+								SessionID:      nativeSID,
+								TranscriptPath: tp,
+								Cwd:            p.Cwd,
+							}, nil)
+							if bgErr == nil {
+								h.mu.Lock()
+								h.bgHydrated[sess.ID] = true
+								h.mu.Unlock()
+								h.seedBackgroundTasks(ctx, sess.ID, bgItems, capturedBgSnap)
+							}
+						}
+					}
 				}
 				watchTargets = append(watchTargets, watcher.Target{
 					SessionID:       sess.ID,
@@ -475,6 +498,8 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 				delete(h.recentInjected, s.ID)
 				delete(h.idleScreenStreak, s.ID)
 				delete(h.turnDiffs, s.ID)
+				delete(h.bgTrackers, s.ID)
+				delete(h.bgHydrated, s.ID)
 				h.mu.Unlock()
 				if w != nil {
 					w.Forget(s.PaneID)
@@ -617,11 +642,15 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			sess.Effort = d.Effort
 		}
 
-		statusChanged, becameIdle := false, false
+		statusChanged, becameIdle, bgChanged := false, false, false
 		if d.ScreenBusy != nil {
 			statusChanged, becameIdle = h.reconcileScreenActivity(&sess, *d.ScreenBusy, d.ScreenInterrupted)
 		}
+		if d.ScreenBackground != nil {
+			bgChanged = h.reconcileBackgroundTasks(&sess, *d.ScreenBackground, time.Now())
+		}
 
+		h.populateSessionCapabilities(&sess)
 		changed := getErr != nil ||
 			sess.Branch != prevBranch ||
 			sess.ModelID != prevModel ||
@@ -630,7 +659,8 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			sess.CtxPct != prevCtx ||
 			sess.QuotaText != prevQuota ||
 			sess.SupportsSendNow != prevSendNow ||
-			sess.Status != prevStatus
+			sess.Status != prevStatus ||
+			bgChanged
 		if err := h.store.UpsertSession(ctx, sess); err == nil && changed {
 			_, _ = h.emit(ctx, protocol.EventSessionUpsert, sess.ID, map[string]any{"session": sess})
 			if becameIdle {
@@ -704,6 +734,8 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 				delete(h.recentInjected, s.ID)
 				delete(h.idleScreenStreak, s.ID)
 				delete(h.turnDiffs, s.ID)
+				delete(h.bgTrackers, s.ID)
+				delete(h.bgHydrated, s.ID)
 				h.mu.Unlock()
 				cl.ForgetPane(nodeID, s.PaneID)
 				_, _ = h.emit(ctx, protocol.EventSessionRemove, s.ID, map[string]any{"sessionId": s.ID})
@@ -816,6 +848,7 @@ func (h *Hub) hydrateSessionHistory(ctx context.Context, sess protocol.AgentSess
 	}
 
 	var entries []provider.ChatEntry
+	var hydratedBg []protocol.BackgroundTaskItem
 	if h.isLocalMachine(sess.MachineID) {
 		if reg == nil {
 			return
@@ -846,11 +879,15 @@ func (h *Hub) hydrateSessionHistory(ctx context.Context, sess protocol.AgentSess
 		}
 		entries = fetched
 		if src != "" && ref.TranscriptPath == "" {
+			ref.TranscriptPath = src
 			h.mu.Lock()
 			m2 := h.liveMeta[sess.ID]
 			m2.transcriptPath = src
 			h.liveMeta[sess.ID] = m2
 			h.mu.Unlock()
+		}
+		if bgProv, ok := prov.(provider.BackgroundHistoryProvider); ok {
+			hydratedBg, _ = bgProv.FetchBackgroundTasks(ctx, ref, nil)
 		}
 	} else {
 		if cl == nil || !cl.IsOnline(sess.MachineID) {
@@ -869,6 +906,7 @@ func (h *Hub) hydrateSessionHistory(ctx context.Context, sess protocol.AgentSess
 			return
 		}
 		entries = res.Entries
+		hydratedBg = res.BackgroundTasks
 		if res.Source != "" && ref.TranscriptPath == "" {
 			h.mu.Lock()
 			m2 := h.liveMeta[sess.ID]
@@ -876,6 +914,13 @@ func (h *Hub) hydrateSessionHistory(ctx context.Context, sess protocol.AgentSess
 			h.liveMeta[sess.ID] = m2
 			h.mu.Unlock()
 		}
+	}
+
+	if len(hydratedBg) > 0 {
+		h.mu.Lock()
+		h.bgHydrated[sess.ID] = true
+		h.mu.Unlock()
+		h.seedBackgroundTasks(ctx, sess.ID, hydratedBg, usage.ScreenBackgroundSnapshot{})
 	}
 
 	if len(entries) == 0 {
@@ -1112,6 +1157,82 @@ func (h *Hub) consumeTurnDiff(sessionID, cwd string) *protocol.DiffSummary {
 	return acc.Build(cwd)
 }
 
+func (h *Hub) getOrCreateBgTrackerLocked(sessionID string, seed []protocol.BackgroundTaskItem) *provider.BackgroundTaskTracker {
+	tracker := h.bgTrackers[sessionID]
+	if tracker == nil {
+		tracker = provider.NewBackgroundTaskTracker()
+		if len(seed) > 0 {
+			tracker.Seed(seed, time.Now())
+		}
+		h.bgTrackers[sessionID] = tracker
+	}
+	return tracker
+}
+
+func (h *Hub) applyBackgroundEvents(sess *protocol.AgentSession, evs []provider.BackgroundTaskEvent, now time.Time) bool {
+	if sess == nil || sess.ID == "" || len(evs) == 0 {
+		return false
+	}
+	h.mu.Lock()
+	tracker := h.getOrCreateBgTrackerLocked(sess.ID, sess.BackgroundTasks)
+	changed := false
+	for _, ev := range evs {
+		if tracker.Apply(ev, now) {
+			changed = true
+		}
+	}
+	sess.BackgroundTasks = tracker.Items()
+	h.mu.Unlock()
+	return changed
+}
+
+func (h *Hub) reconcileBackgroundTasks(sess *protocol.AgentSession, snap usage.ScreenBackgroundSnapshot, now time.Time) bool {
+	if sess == nil || sess.ID == "" || !snap.HasScreen {
+		return false
+	}
+	h.mu.Lock()
+	tracker := h.getOrCreateBgTrackerLocked(sess.ID, sess.BackgroundTasks)
+	changed := tracker.ReconcileScreen(snap, now)
+	sess.BackgroundTasks = tracker.Items()
+	h.mu.Unlock()
+	return changed
+}
+
+func (h *Hub) seedBackgroundTasks(ctx context.Context, sessionID string, items []protocol.BackgroundTaskItem, snap usage.ScreenBackgroundSnapshot) {
+	if sessionID == "" || len(items) == 0 {
+		return
+	}
+	now := time.Now()
+	h.mu.Lock()
+	tracker := h.getOrCreateBgTrackerLocked(sessionID, nil)
+	changed := tracker.Seed(items, now)
+	if snap.HasScreen && tracker.ReconcileScreen(snap, now) {
+		changed = true
+	}
+	latestItems := tracker.Items()
+	h.mu.Unlock()
+	if !changed {
+		return
+	}
+	h.queueMu.Lock()
+	sess, err := h.store.GetSession(ctx, sessionID)
+	if err != nil {
+		h.queueMu.Unlock()
+		return
+	}
+	if provider.BackgroundTaskItemsEqual(sess.BackgroundTasks, latestItems) {
+		h.queueMu.Unlock()
+		return
+	}
+	sess.BackgroundTasks = latestItems
+	h.populateSessionCapabilities(&sess)
+	uerr := h.store.UpsertSession(ctx, sess)
+	h.queueMu.Unlock()
+	if uerr == nil {
+		_, _ = h.emit(ctx, protocol.EventSessionUpsert, sessionID, map[string]any{"session": sess})
+	}
+}
+
 // HandleChatEntries translates incremental provider ChatEntries into structured TimelineItems,
 // updates session state, emits live events, and triggers per-device offline push notifications.
 func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries []provider.ChatEntry) {
@@ -1123,15 +1244,24 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 		return
 	}
 
+	now := time.Now()
 	ts := nowUTC()
 	sawNewTurnActivity := false
+	hasVisibleEntry := false
+	bgChanged := false
 	for _, e := range entries {
+		if len(e.BackgroundEvents) > 0 {
+			if h.applyBackgroundEvents(&sess, e.BackgroundEvents, now) {
+				bgChanged = true
+			}
+		}
 		itemTS := e.TS
 		if itemTS == "" {
 			itemTS = ts
 		}
 		switch e.Role {
 		case "user":
+			hasVisibleEntry = true
 			sawNewTurnActivity = true
 			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			h.resetIdleScreenStreak(sessionID)
@@ -1154,6 +1284,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 			sess.Preview = provider.ClipLine(e.Text, 80)
 
 		case "thinking", "tool", "tool_result":
+			hasVisibleEntry = true
 			sawNewTurnActivity = true
 			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			h.resetIdleScreenStreak(sessionID)
@@ -1175,6 +1306,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 			sess.Preview = provider.ClipLine(e.Text, 80)
 
 		case "assistant":
+			hasVisibleEntry = true
 			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			isFinal := e.IsFinal == nil || *e.IsFinal
 			diffSummary := e.DiffSummary
@@ -1208,6 +1340,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 			}
 
 		case "question":
+			hasVisibleEntry = true
 			q := protocol.PendingQuestion{
 				AskID:     h.nextID("ask"),
 				SessionID: sessionID,
@@ -1243,6 +1376,26 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 				Seq:       ev.Seq,
 			})
 		}
+	}
+
+	if !hasVisibleEntry {
+		if !bgChanged {
+			return
+		}
+		h.queueMu.Lock()
+		latest, lerr := h.store.GetSession(ctx, sessionID)
+		if lerr != nil {
+			h.queueMu.Unlock()
+			return
+		}
+		latest.BackgroundTasks = sess.BackgroundTasks
+		h.populateSessionCapabilities(&latest)
+		uerr := h.store.UpsertSession(ctx, latest)
+		h.queueMu.Unlock()
+		if uerr == nil {
+			_, _ = h.emit(ctx, protocol.EventSessionUpsert, sessionID, map[string]any{"session": latest})
+		}
+		return
 	}
 
 	if sawNewTurnActivity {

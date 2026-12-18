@@ -118,6 +118,8 @@ type Hub struct {
 	lastAutoDrainAt    map[string]time.Time
 	idleScreenStreak   map[string]int
 	turnDiffs          map[string]*provider.TurnDiffAccumulator
+	bgTrackers         map[string]*provider.BackgroundTaskTracker
+	bgHydrated         map[string]bool
 	questionAnswerMode string
 	questionTimings    questionAnswerTimings
 }
@@ -161,6 +163,8 @@ func New(st *store.Store, machineID string) *Hub {
 		lastAutoDrainAt:    make(map[string]time.Time),
 		idleScreenStreak:   make(map[string]int),
 		turnDiffs:          make(map[string]*provider.TurnDiffAccumulator),
+		bgTrackers:         make(map[string]*provider.BackgroundTaskTracker),
+		bgHydrated:         make(map[string]bool),
 		questionAnswerMode: config.QuestionAnswerModeNative,
 		questionTimings:    defaultQuestionAnswerTimings(),
 	}
@@ -931,6 +935,8 @@ func (h *Hub) DeleteSession(ctx context.Context, sessionID string) error {
 	delete(h.termResized, sessionID)
 	delete(h.idleScreenStreak, sessionID)
 	delete(h.turnDiffs, sessionID)
+	delete(h.bgTrackers, sessionID)
+	delete(h.bgHydrated, sessionID)
 	h.mu.Unlock()
 	h.clearAutoDrainGuard(sessionID)
 	if getErr == nil {
@@ -1079,6 +1085,9 @@ func (h *Hub) populateSessionCapabilities(sess *protocol.AgentSession) {
 	}
 	h.mu.RLock()
 	meta, ok := h.liveMeta[sess.ID]
+	if tracker := h.bgTrackers[sess.ID]; tracker != nil {
+		sess.BackgroundTasks = tracker.Items()
+	}
 	h.mu.RUnlock()
 	if ok && meta.supportsSendNow != nil {
 		sess.SupportsSendNow = *meta.supportsSendNow

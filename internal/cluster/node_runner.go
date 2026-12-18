@@ -496,6 +496,8 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 						busy, interrupted := usage.DetectScreenActivity(screen, string(hit.ProviderID))
 						det.ScreenBusy = &busy
 						det.ScreenInterrupted = interrupted
+						bgSnap := usage.DetectScreenBackgroundTasks(screen, string(hit.ProviderID))
+						det.ScreenBackground = &bgSnap
 					}
 				}
 			}
@@ -669,16 +671,24 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 				p.TranscriptPath = ns.TranscriptPath
 			}
 		}
-		entries, src, err := prov.FetchHistory(ctx, provider.TranscriptRef{
+		ref := provider.TranscriptRef{
 			PaneID:         p.PaneID,
 			SessionID:      p.SessionID,
 			TranscriptPath: p.TranscriptPath,
 			Cwd:            p.Cwd,
-		}, p.Limit, r.opts.Env)
+		}
+		entries, src, err := prov.FetchHistory(ctx, ref, p.Limit, r.opts.Env)
 		if err != nil {
 			return nil, err
 		}
-		return FetchHistoryResult{Entries: entries, Source: src}, nil
+		var bgTasks []protocol.BackgroundTaskItem
+		if bgProv, ok := prov.(provider.BackgroundHistoryProvider); ok {
+			if src != "" && ref.TranscriptPath == "" {
+				ref.TranscriptPath = src
+			}
+			bgTasks, _ = bgProv.FetchBackgroundTasks(ctx, ref, r.opts.Env)
+		}
+		return FetchHistoryResult{Entries: entries, BackgroundTasks: bgTasks, Source: src}, nil
 
 	case "getModels":
 		var p GetModelsParams

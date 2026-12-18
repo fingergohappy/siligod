@@ -26,9 +26,18 @@ var (
 	pastedTagRe       = regexp.MustCompile(`(?i)</?pasted_content\b[^>]*>`)
 	bashInputTagRe    = regexp.MustCompile(`(?is)^<bash-input>(.*?)</bash-input>$`)
 	taskNotifTagRe    = regexp.MustCompile(`(?i)^\s*<task-notification\b`)
+	taskNotifBlockRe  = regexp.MustCompile(`(?is)<task-notification\b[^>]*>(.*?)</task-notification>`)
 	summaryTagRe      = regexp.MustCompile(`(?is)<summary>(.*?)</summary>`)
 	taskIDTagRe       = regexp.MustCompile(`(?i)<task-id>([^<]+)</task-id>`)
+	toolUseIDTagRe    = regexp.MustCompile(`(?i)<tool-use-id>([^<]+)</tool-use-id>`)
+	outputFileTagRe   = regexp.MustCompile(`(?i)<output-file>([^<]+)</output-file>`)
 	taskStatusTagRe   = regexp.MustCompile(`(?i)<status>([^<]+)</status>`)
+	claudeBgBashIDRe  = regexp.MustCompile(`(?i)Command running in background with ID:\s*([A-Za-z0-9_-]+)`)
+	claudeBgBashOutRe = regexp.MustCompile(`(?i)Output is being written to:\s*([^\s\r\n]+)`)
+	claudeAsyncAgtRe  = regexp.MustCompile(`(?i)Async agent launched`)
+	claudeAgentIDRe   = regexp.MustCompile(`(?i)agentId:\s*([A-Za-z0-9_-]+)`)
+	claudeAgentOutRe  = regexp.MustCompile(`(?i)(?:output[_\s-]*file|transcript):\s*([^\s\r\n]+)`)
+	claudeOutputPthRe = regexp.MustCompile(`(/[^\s"'<>]+\.(?:output|jsonl))`)
 	toolUseErrTagRe   = regexp.MustCompile(`(?i)</?tool_use_error>`)
 	permHintRe        = regexp.MustCompile(`(?i)permission|approve|allow|授权|权限`)
 	claudeToolArgKeys = map[string]string{
@@ -377,6 +386,7 @@ func ParseClaudeLines(lines []string) []provider.ChatEntry {
 		type claudeToolEntry struct {
 			label string
 			diffs []protocol.DiffFile
+			bgEvs []provider.BackgroundTaskEvent
 		}
 		var thinkings, texts []string
 		var tools []claudeToolEntry
@@ -409,6 +419,7 @@ func ParseClaudeLines(lines []string) []provider.ChatEntry {
 				tools = append(tools, claudeToolEntry{
 					label: summarizeClaudeTool(tname, b["input"]),
 					diffs: extractClaudeToolDiffs(tname, b["input"]),
+					bgEvs: extractClaudeToolUseBgEvents(strField(b, "id"), tname, b["input"], ts),
 				})
 			}
 		}
@@ -435,11 +446,12 @@ func ParseClaudeLines(lines []string) []provider.ChatEntry {
 		}
 		for _, tl := range tools {
 			out = append(out, provider.ChatEntry{
-				Role:      "tool",
-				Text:      tl.label,
-				ToolLabel: tl.label,
-				ToolDiffs: tl.diffs,
-				TS:        ts,
+				Role:             "tool",
+				Text:             tl.label,
+				ToolLabel:        tl.label,
+				ToolDiffs:        tl.diffs,
+				BackgroundEvents: tl.bgEvs,
+				TS:               ts,
 			})
 		}
 
@@ -463,7 +475,12 @@ func handleClaudeUser(rec, msg map[string]any, ts string, out *[]provider.ChatEn
 			return
 		}
 		if isTaskNotification(rec, s) {
-			*out = append(*out, provider.ChatEntry{Role: "background", Text: extractTaskNotifSummary(s), TS: ts})
+			*out = append(*out, provider.ChatEntry{
+				Role:             "background",
+				Text:             extractTaskNotifSummary(s),
+				BackgroundEvents: extractClaudeTaskNotifBgEvents(s, ts),
+				TS:               ts,
+			})
 			return
 		}
 		if isNonHumanUser(rec) {
@@ -497,8 +514,20 @@ func handleClaudeUser(rec, msg map[string]any, ts string, out *[]provider.ChatEn
 		case "image":
 			images++
 		case "tool_result":
-			if txt, isErr, ok := summarizeClaudeToolResult(b["content"], boolField(b, "is_error")); ok {
-				*out = append(*out, provider.ChatEntry{Role: "tool_result", Text: txt, IsError: isErr, TS: ts})
+			toolUseID := strField(b, "tool_use_id")
+			rawRes := extractBlockOrStringText(b["content"])
+			isErr := boolField(b, "is_error")
+			bgEvs := extractClaudeToolResultBgEvents(toolUseID, rawRes, isErr, ts)
+			if txt, isErr2, ok := summarizeClaudeToolResult(b["content"], isErr); ok {
+				*out = append(*out, provider.ChatEntry{
+					Role:             "tool_result",
+					Text:             txt,
+					IsError:          isErr2,
+					BackgroundEvents: bgEvs,
+					TS:               ts,
+				})
+			} else if len(bgEvs) > 0 {
+				*out = append(*out, provider.ChatEntry{Role: "bg_event", BackgroundEvents: bgEvs, TS: ts})
 			}
 		}
 	}
@@ -512,7 +541,12 @@ func handleClaudeUser(rec, msg map[string]any, ts string, out *[]provider.ChatEn
 		return
 	}
 	if isTaskNotification(rec, rawJoined) {
-		*out = append(*out, provider.ChatEntry{Role: "background", Text: extractTaskNotifSummary(rawJoined), TS: ts})
+		*out = append(*out, provider.ChatEntry{
+			Role:             "background",
+			Text:             extractTaskNotifSummary(rawJoined),
+			BackgroundEvents: extractClaudeTaskNotifBgEvents(rawJoined, ts),
+			TS:               ts,
+		})
 		return
 	}
 	if isNonHumanUser(rec) {
@@ -720,6 +754,199 @@ func (p *Provider) FetchHistory(_ context.Context, ref provider.TranscriptRef, l
 		}
 	})
 	return col.Results(limit), file, nil
+}
+
+// FetchBackgroundTasks hydrates running and recently finished background shells & subagents
+// from the tail of a Claude Code session transcript.
+func (p *Provider) FetchBackgroundTasks(_ context.Context, ref provider.TranscriptRef, env provider.EnvMap) ([]protocol.BackgroundTaskItem, error) {
+	file := ResolveTranscript(ref, env, false)
+	if file == "" {
+		return nil, nil
+	}
+	tracker := provider.NewBackgroundTaskTracker()
+	now := time.Now()
+	provider.StreamTailLines(file, provider.MaxHistoryTailBytes, func(line string) {
+		for _, e := range ParseClaudeLines([]string{line}) {
+			for _, ev := range e.BackgroundEvents {
+				tracker.Apply(ev, now)
+			}
+		}
+	})
+	return tracker.Items(), nil
+}
+
+func extractClaudeToolUseBgEvents(toolUseID, name string, rawInput any, ts string) []provider.BackgroundTaskEvent {
+	if toolUseID == "" {
+		return nil
+	}
+	obj, _ := provider.ParseMaybeJSON(rawInput).(map[string]any)
+	switch name {
+	case "Bash":
+		isBg := boolField(obj, "run_in_background")
+		desc := firstLine(strField(obj, "description"), 80)
+		cmd := firstLine(strField(obj, "command"), 120)
+		title := desc
+		if title == "" {
+			title = firstLine(cmd, 80)
+		}
+		if title == "" {
+			title = "后台 Shell"
+		}
+		sub := cmd
+		if sub == title {
+			sub = ""
+		}
+		return []provider.BackgroundTaskEvent{{
+			Action:    provider.BgActionPendingCall,
+			AliasID:   toolUseID,
+			Kind:      protocol.BackgroundTaskShell,
+			Title:     title,
+			Subtitle:  sub,
+			TS:        ts,
+			Immediate: isBg,
+		}}
+
+	case "Agent", "Task":
+		desc := firstLine(strField(obj, "description"), 80)
+		prompt := firstLine(strField(obj, "prompt"), 80)
+		subType := strField(obj, "subagent_type")
+		title := orDefault(desc, orDefault(prompt, "子代理"))
+		return []provider.BackgroundTaskEvent{{
+			Action:    provider.BgActionPendingCall,
+			AliasID:   toolUseID,
+			Kind:      protocol.BackgroundTaskSubagent,
+			Title:     title,
+			Subtitle:  subType,
+			TS:        ts,
+			Immediate: true,
+		}}
+	}
+	return nil
+}
+
+func extractClaudeToolResultBgEvents(toolUseID, raw string, isErr bool, ts string) []provider.BackgroundTaskEvent {
+	// 1. Background Bash launch result.
+	if m := claudeBgBashIDRe.FindStringSubmatch(raw); len(m) == 2 {
+		id := strings.TrimSpace(m[1])
+		logPath := ""
+		if lm := claudeBgBashOutRe.FindStringSubmatch(raw); len(lm) == 2 {
+			logPath = strings.TrimRight(strings.TrimSpace(lm[1]), ".,;)")
+		}
+		return []provider.BackgroundTaskEvent{{
+			Action:  provider.BgActionStart,
+			ID:      id,
+			AliasID: toolUseID,
+			Kind:    protocol.BackgroundTaskShell,
+			Status:  protocol.BackgroundTaskRunning,
+			TS:      ts,
+			LogPath: logPath,
+		}}
+	}
+
+	// 2. Async Agent/Task launch result.
+	if claudeAsyncAgtRe.MatchString(raw) {
+		if m := claudeAgentIDRe.FindStringSubmatch(raw); len(m) == 2 {
+			agentID := strings.TrimSpace(m[1])
+			logPath := ""
+			if lm := claudeAgentOutRe.FindStringSubmatch(raw); len(lm) == 2 {
+				logPath = strings.TrimRight(strings.TrimSpace(lm[1]), ".,;)")
+			} else if pm := claudeOutputPthRe.FindStringSubmatch(raw); len(pm) == 2 {
+				logPath = strings.TrimRight(strings.TrimSpace(pm[1]), ".,;)")
+			}
+			return []provider.BackgroundTaskEvent{{
+				Action:  provider.BgActionStart,
+				ID:      agentID,
+				AliasID: toolUseID,
+				Kind:    protocol.BackgroundTaskSubagent,
+				Status:  protocol.BackgroundTaskRunning,
+				TS:      ts,
+				LogPath: logPath,
+			}}
+		}
+	}
+
+	// 3. Non-async tool_result: closes any immediately-tracked sync Agent/Task or failed Bash(bg).
+	if toolUseID != "" {
+		st := protocol.BackgroundTaskDone
+		if isErr {
+			st = protocol.BackgroundTaskError
+		}
+		detail := firstLine(toolUseErrTagRe.ReplaceAllString(raw, ""), 100)
+		return []provider.BackgroundTaskEvent{{
+			Action:  provider.BgActionToolResult,
+			AliasID: toolUseID,
+			Status:  st,
+			TS:      ts,
+			Detail:  detail,
+		}}
+	}
+	return nil
+}
+
+func extractClaudeTaskNotifBgEvents(raw, ts string) []provider.BackgroundTaskEvent {
+	var blocks []string
+	if matches := taskNotifBlockRe.FindAllStringSubmatch(raw, -1); len(matches) > 0 {
+		for _, m := range matches {
+			blocks = append(blocks, m[1])
+		}
+	} else {
+		blocks = []string{raw}
+	}
+
+	unescape := strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`, "&#39;", "'")
+	var out []provider.BackgroundTaskEvent
+	for _, block := range blocks {
+		var taskID, toolUseID, outFile, rawStatus, summary string
+		if m := taskIDTagRe.FindStringSubmatch(block); len(m) == 2 {
+			taskID = strings.TrimSpace(m[1])
+		}
+		if m := toolUseIDTagRe.FindStringSubmatch(block); len(m) == 2 {
+			toolUseID = strings.TrimSpace(m[1])
+		}
+		if m := outputFileTagRe.FindStringSubmatch(block); len(m) == 2 {
+			outFile = strings.TrimSpace(m[1])
+		}
+		if m := taskStatusTagRe.FindStringSubmatch(block); len(m) == 2 {
+			rawStatus = strings.ToLower(strings.TrimSpace(m[1]))
+		}
+		if m := summaryTagRe.FindStringSubmatch(block); len(m) == 2 {
+			summary = provider.ClipLine(unescape.Replace(m[1]), 120)
+		}
+		if taskID == "" && toolUseID == "" {
+			continue
+		}
+		st := protocol.BackgroundTaskDone
+		switch rawStatus {
+		case "failed", "error":
+			st = protocol.BackgroundTaskError
+		}
+		kind := protocol.BackgroundTaskShell
+		lowerSum := strings.ToLower(summary)
+		if strings.HasPrefix(lowerSum, "agent ") || strings.HasPrefix(lowerSum, "subagent ") {
+			kind = protocol.BackgroundTaskSubagent
+		}
+		detail := summary
+		if detail == "" {
+			switch rawStatus {
+			case "killed", "stopped", "cancelled", "canceled":
+				detail = "已停止"
+			default:
+				detail = rawStatus
+			}
+		}
+		out = append(out, provider.BackgroundTaskEvent{
+			Action:  provider.BgActionFinish,
+			ID:      taskID,
+			AliasID: toolUseID,
+			Kind:    kind,
+			Title:   summary,
+			Status:  st,
+			TS:      ts,
+			LogPath: outFile,
+			Detail:  detail,
+		})
+	}
+	return out
 }
 
 func extractClaudeToolDiffs(name string, rawInput any) []protocol.DiffFile {
