@@ -1619,3 +1619,50 @@ func TestIsIdleShellPaneAndBarePaneFiltering(t *testing.T) {
 		t.Fatalf("expected launchable bare pane %%11 restored on -zsh, got %+v", boot.BarePanes)
 	}
 }
+
+func TestReconcileScreenActivityStatusTransitions(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "reconcile.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	h := New(st, "fedora")
+
+	// 1. StatusWaiting is never overwritten by screen activity.
+	waiting := protocol.AgentSession{
+		ID:        "sess-wait",
+		Status:    protocol.StatusWaiting,
+		UpdatedAt: time.Now().UTC().Add(-20 * time.Second).Format(time.RFC3339),
+	}
+	if ch, idle := h.reconcileScreenActivity(&waiting, false, true); ch || idle || waiting.Status != protocol.StatusWaiting {
+		t.Fatalf("StatusWaiting must not change: ch=%v idle=%v status=%s", ch, idle, waiting.Status)
+	}
+
+	// 2. StatusRunning + explicit interrupt cue after >=2s flips to StatusIdle on first tick.
+	interrupted := protocol.AgentSession{
+		ID:        "sess-int",
+		Status:    protocol.StatusRunning,
+		UpdatedAt: time.Now().UTC().Add(-3 * time.Second).Format(time.RFC3339),
+	}
+	if ch, idle := h.reconcileScreenActivity(&interrupted, false, true); !ch || !idle || interrupted.Status != protocol.StatusIdle {
+		t.Fatalf("expected immediate idle on explicit interrupt: ch=%v idle=%v status=%s", ch, idle, interrupted.Status)
+	}
+
+	// 3. StatusRunning + quiet idle screen requires 2 consecutive ticks past 6s grace.
+	quiet := protocol.AgentSession{
+		ID:        "sess-quiet",
+		Status:    protocol.StatusRunning,
+		UpdatedAt: time.Now().UTC().Add(-8 * time.Second).Format(time.RFC3339),
+	}
+	if ch, idle := h.reconcileScreenActivity(&quiet, false, false); ch || idle || quiet.Status != protocol.StatusRunning {
+		t.Fatalf("expected 1st quiet tick to keep running: ch=%v idle=%v status=%s", ch, idle, quiet.Status)
+	}
+	if ch, idle := h.reconcileScreenActivity(&quiet, false, false); !ch || !idle || quiet.Status != protocol.StatusIdle {
+		t.Fatalf("expected 2nd quiet tick to flip to idle: ch=%v idle=%v status=%s", ch, idle, quiet.Status)
+	}
+
+	// 4. StatusIdle + busy spinner flips to StatusRunning.
+	if ch, idle := h.reconcileScreenActivity(&quiet, true, false); !ch || idle || quiet.Status != protocol.StatusRunning {
+		t.Fatalf("expected busy screen to flip idle->running: ch=%v idle=%v status=%s", ch, idle, quiet.Status)
+	}
+}

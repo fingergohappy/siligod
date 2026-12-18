@@ -136,10 +136,21 @@ type RemoteDetectedPane struct {
 	Cwd            string              `json:"cwd"`
 	ProviderID     protocol.ProviderID `json:"providerId"`
 	ProviderLabel  string              `json:"providerLabel"`
-	AgentPID        int                 `json:"agentPid,omitempty"`
-	SessionID       string              `json:"sessionId,omitempty"`
-	TranscriptPath  string              `json:"transcriptPath,omitempty"`
-	SupportsSendNow bool                `json:"supportsSendNow,omitempty"`
+	AgentPID           int    `json:"agentPid,omitempty"`
+	SessionID          string `json:"sessionId,omitempty"`
+	TranscriptPath     string `json:"transcriptPath,omitempty"`
+	TranscriptFallback bool   `json:"transcriptFallback,omitempty"`
+	SupportsSendNow    bool   `json:"supportsSendNow,omitempty"`
+	Branch             string `json:"branch,omitempty"`
+	ModelID            string `json:"modelId,omitempty"`
+	ModelLabel         string `json:"modelLabel,omitempty"`
+	ModelShort         string `json:"modelShort,omitempty"`
+	Effort             string `json:"effort,omitempty"`
+	CtxPct             *int   `json:"ctxPct,omitempty"`
+	QuotaText          string `json:"quotaText,omitempty"`
+	QuotaPct           int    `json:"quotaPct,omitempty"`
+	ScreenBusy         *bool  `json:"screenBusy,omitempty"`
+	ScreenInterrupted  bool   `json:"screenInterrupted,omitempty"`
 }
 
 type CreatePaneParams struct {
@@ -209,6 +220,7 @@ type CaptureScreenResult struct {
 type FetchHistoryParams struct {
 	ProviderID     protocol.ProviderID `json:"providerId"`
 	PaneID         string              `json:"paneId"`
+	AgentPID       int                 `json:"agentPid,omitempty"`
 	SessionID      string              `json:"sessionId,omitempty"`
 	TranscriptPath string              `json:"transcriptPath,omitempty"`
 	Cwd            string              `json:"cwd,omitempty"`

@@ -113,8 +113,9 @@ type Hub struct {
 	recentInjected  map[string][]injectedPromptEcho
 	liveActivity    map[string]liveActivityTrack
 	historyMu       sync.Mutex
-	queueMu         sync.Mutex
-	lastAutoDrainAt map[string]time.Time
+	queueMu          sync.Mutex
+	lastAutoDrainAt  map[string]time.Time
+	idleScreenStreak map[string]int
 }
 
 // New constructs a Hub backed by st.
@@ -152,8 +153,9 @@ func New(st *store.Store, machineID string) *Hub {
 		historyHydrated: make(map[string]bool),
 		historyEmptyAt:  make(map[string]time.Time),
 		recentInjected:  make(map[string][]injectedPromptEcho),
-		liveActivity:    make(map[string]liveActivityTrack),
-		lastAutoDrainAt: make(map[string]time.Time),
+		liveActivity:     make(map[string]liveActivityTrack),
+		lastAutoDrainAt:  make(map[string]time.Time),
+		idleScreenStreak: make(map[string]int),
 	}
 	return h
 }
@@ -902,6 +904,7 @@ func (h *Hub) DeleteSession(ctx context.Context, sessionID string) error {
 	delete(h.recentInjected, sessionID)
 	delete(h.liveActivity, sessionID)
 	delete(h.termResized, sessionID)
+	delete(h.idleScreenStreak, sessionID)
 	h.mu.Unlock()
 	h.clearAutoDrainGuard(sessionID)
 	if getErr == nil {
@@ -995,6 +998,7 @@ func (h *Hub) SendPrompt(ctx context.Context, sessionID string, req protocol.Pro
 	sess.Status = protocol.StatusRunning
 	sess.Preview = text
 	sess.UpdatedAt = ts
+	h.resetIdleScreenStreak(sess.ID)
 	if err := h.store.UpsertSession(ctx, sess); err != nil {
 		return protocol.PromptResponse{}, err
 	}

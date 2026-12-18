@@ -169,6 +169,57 @@ func isIdleShellPane(p mux.PaneInfo, tree []proc.ProcNode) bool {
 	return true
 }
 
+func (h *Hub) resetIdleScreenStreak(sessionID string) {
+	h.mu.Lock()
+	delete(h.idleScreenStreak, sessionID)
+	h.mu.Unlock()
+}
+
+// reconcileScreenActivity reconciles sess.Status against live terminal screen activity.
+// Returns (changed, becameIdle) so callers can emit session.upsert, end LiveActivity, and drain queue.
+func (h *Hub) reconcileScreenActivity(sess *protocol.AgentSession, busy, interrupted bool) (changed bool, becameIdle bool) {
+	if sess == nil || sess.Status == protocol.StatusWaiting {
+		return false, false
+	}
+	if busy {
+		h.resetIdleScreenStreak(sess.ID)
+		if sess.Status == protocol.StatusIdle {
+			sess.Status = protocol.StatusRunning
+			sess.UpdatedAt = nowUTC()
+			return true, false
+		}
+		return false, false
+	}
+	if sess.Status != protocol.StatusRunning {
+		h.resetIdleScreenStreak(sess.ID)
+		return false, false
+	}
+	updatedAt, err := time.Parse(time.RFC3339, sess.UpdatedAt)
+	if err != nil {
+		return false, false
+	}
+	age := time.Since(updatedAt)
+	if interrupted && age >= 2*time.Second {
+		sess.Status = protocol.StatusIdle
+		sess.UpdatedAt = nowUTC()
+		h.resetIdleScreenStreak(sess.ID)
+		return true, true
+	}
+	if age >= 6*time.Second {
+		h.mu.Lock()
+		streak := h.idleScreenStreak[sess.ID] + 1
+		h.idleScreenStreak[sess.ID] = streak
+		h.mu.Unlock()
+		if streak >= 2 {
+			sess.Status = protocol.StatusIdle
+			sess.UpdatedAt = nowUTC()
+			h.resetIdleScreenStreak(sess.ID)
+			return true, true
+		}
+	}
+	return false, false
+}
+
 // SyncLocalPanes discovers local tmux panes, identifies running coding agents and bare shell panes,
 // refreshes ctx%/quota snapshots, reaps dead local panes, and updates the local transcript watcher.
 func (h *Hub) SyncLocalPanes(ctx context.Context) error {
@@ -257,7 +308,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 			sess.Cwd = p.Cwd
 		}
 
-		prevBranch, prevModel, prevEffort, prevCtx, prevQuota, prevSendNow := sess.Branch, sess.ModelID, sess.Effort, sess.CtxPct, sess.QuotaText, sess.SupportsSendNow
+		prevBranch, prevModel, prevModelShort, prevEffort, prevCtx, prevQuota, prevSendNow, prevStatus := sess.Branch, sess.ModelID, sess.ModelShort, sess.Effort, sess.CtxPct, sess.QuotaText, sess.SupportsSendNow, sess.Status
 		sess.SupportsSendNow = h.sendNowCapability(hit.ProviderID).SupportsTrigger
 		if br := gitdiff.ReadBranchFast(p.Cwd); br != "" {
 			sess.Branch = br
@@ -269,6 +320,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 		h.liveMeta[sess.ID] = meta
 		h.mu.Unlock()
 
+		statusChanged, becameIdle := false, false
 		if capper, ok := m.(mux.Capturer); ok {
 			if screen, capErr := capper.CapturePane(ctx, p.ID, 30, true); capErr == nil && screen != "" {
 				if u := usage.ParseFromScreen(screen, string(hit.ProviderID), usage.ParseOptions{}); u != nil {
@@ -300,18 +352,30 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 						}
 					}
 				}
+				busy, interrupted := usage.DetectScreenActivity(screen, string(hit.ProviderID))
+				statusChanged, becameIdle = h.reconcileScreenActivity(&sess, busy, interrupted)
 			}
 		}
 
 		changed := getErr != nil ||
 			sess.Branch != prevBranch ||
 			sess.ModelID != prevModel ||
+			sess.ModelShort != prevModelShort ||
 			sess.Effort != prevEffort ||
 			sess.CtxPct != prevCtx ||
 			sess.QuotaText != prevQuota ||
-			sess.SupportsSendNow != prevSendNow
+			sess.SupportsSendNow != prevSendNow ||
+			sess.Status != prevStatus
 		if err := h.store.UpsertSession(ctx, sess); err == nil && changed {
 			_, _ = h.emit(ctx, protocol.EventSessionUpsert, sess.ID, map[string]any{"session": sess})
+			if becameIdle {
+				h.updateLiveActivityAsync(ctx, sess, sess.Preview, "end")
+				go func(id string) {
+					_, _, _ = h.drainNextQueuedIfIdle(context.Background(), id, false)
+				}(sess.ID)
+			} else if statusChanged {
+				h.updateLiveActivityAsync(ctx, sess, sess.Preview, "")
+			}
 		}
 
 		if sess.Attached {
@@ -384,6 +448,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 				delete(h.historyHydrated, s.ID)
 				delete(h.historyEmptyAt, s.ID)
 				delete(h.recentInjected, s.ID)
+				delete(h.idleScreenStreak, s.ID)
 				h.mu.Unlock()
 				if w != nil {
 					w.Forget(s.PaneID)
@@ -476,7 +541,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			short = string(d.ProviderID)
 		}
 		sess := existing
-		prevSendNow := sess.SupportsSendNow
+		prevBranch, prevModel, prevModelShort, prevEffort, prevCtx, prevQuota, prevSendNow, prevStatus := sess.Branch, sess.ModelID, sess.ModelShort, sess.Effort, sess.CtxPct, sess.QuotaText, sess.SupportsSendNow, sess.Status
 		if getErr != nil {
 			sess = protocol.AgentSession{
 				ID:              sessID,
@@ -501,28 +566,100 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			sess.Cwd = d.Cwd
 			sess.SupportsSendNow = d.SupportsSendNow
 		}
-		if err := h.store.UpsertSession(ctx, sess); err == nil && (getErr != nil || sess.SupportsSendNow != prevSendNow) {
+		if d.Branch != "" {
+			sess.Branch = d.Branch
+		}
+		if d.CtxPct != nil {
+			sess.CtxPct = *d.CtxPct
+		}
+		if d.QuotaText != "" {
+			sess.QuotaText = d.QuotaText
+			sess.QuotaPct = d.QuotaPct
+		}
+		if d.ModelID != "" {
+			sess.ModelID = d.ModelID
+		}
+		if d.ModelLabel != "" {
+			sess.ModelLabel = d.ModelLabel
+		}
+		if d.ModelShort != "" {
+			sess.ModelShort = d.ModelShort
+		} else if d.ModelLabel != "" && sess.ModelShort == "" {
+			sess.ModelShort = d.ModelLabel
+		}
+		if d.Effort != "" {
+			sess.Effort = d.Effort
+		}
+
+		statusChanged, becameIdle := false, false
+		if d.ScreenBusy != nil {
+			statusChanged, becameIdle = h.reconcileScreenActivity(&sess, *d.ScreenBusy, d.ScreenInterrupted)
+		}
+
+		changed := getErr != nil ||
+			sess.Branch != prevBranch ||
+			sess.ModelID != prevModel ||
+			sess.ModelShort != prevModelShort ||
+			sess.Effort != prevEffort ||
+			sess.CtxPct != prevCtx ||
+			sess.QuotaText != prevQuota ||
+			sess.SupportsSendNow != prevSendNow ||
+			sess.Status != prevStatus
+		if err := h.store.UpsertSession(ctx, sess); err == nil && changed {
 			_, _ = h.emit(ctx, protocol.EventSessionUpsert, sess.ID, map[string]any{"session": sess})
+			if becameIdle {
+				h.updateLiveActivityAsync(ctx, sess, sess.Preview, "end")
+				go func(id string) {
+					_, _, _ = h.drainNextQueuedIfIdle(context.Background(), id, false)
+				}(sess.ID)
+			} else if statusChanged {
+				h.updateLiveActivityAsync(ctx, sess, sess.Preview, "")
+			}
+		}
+
+		agentPID := d.AgentPID
+		if agentPID <= 0 {
+			agentPID = d.PanePID
 		}
 		supportsCopy := d.SupportsSendNow
 		h.mu.Lock()
+		cached := h.liveMeta[sess.ID]
+		nativeSID := d.SessionID
+		tp := d.TranscriptPath
+		usedFallback := d.TranscriptFallback
+		if tp == "" && cached.transcriptPath != "" && !cached.transcriptFallback {
+			if nativeSID == "" {
+				nativeSID = cached.nativeSessionID
+			}
+			tp = cached.transcriptPath
+			usedFallback = false
+		}
+		newlyResolvedTranscript := cached.transcriptPath == "" && tp != ""
+		needHydrate := sess.Attached && tp != "" && (newlyResolvedTranscript || !h.historyHydrated[sess.ID])
+		if newlyResolvedTranscript {
+			delete(h.historyEmptyAt, sess.ID)
+		}
 		h.liveMeta[sess.ID] = liveSessionMeta{
-			agentPID:        d.PanePID,
-			nativeSessionID: d.SessionID,
-			transcriptPath:  d.TranscriptPath,
-			supportsSendNow: &supportsCopy,
+			agentPID:           agentPID,
+			nativeSessionID:    nativeSID,
+			transcriptPath:     tp,
+			transcriptFallback: usedFallback,
+			supportsSendNow:    &supportsCopy,
 		}
 		h.mu.Unlock()
 		if sess.Attached {
 			tracked = append(tracked, cluster.TrackedSession{
 				SessionID:       sess.ID,
 				PaneID:          d.PaneID,
-				PanePID:         d.PanePID,
+				PanePID:         agentPID,
 				ProviderID:      d.ProviderID,
-				NativeSessionID: d.SessionID,
-				TranscriptPath:  d.TranscriptPath,
+				NativeSessionID: nativeSID,
+				TranscriptPath:  tp,
 				Cwd:             d.Cwd,
 			})
+			if needHydrate {
+				go h.hydrateSessionHistory(context.Background(), sess, false)
+			}
 		}
 	}
 
@@ -539,6 +676,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 				delete(h.historyHydrated, s.ID)
 				delete(h.historyEmptyAt, s.ID)
 				delete(h.recentInjected, s.ID)
+				delete(h.idleScreenStreak, s.ID)
 				h.mu.Unlock()
 				cl.ForgetPane(nodeID, s.PaneID)
 				_, _ = h.emit(ctx, protocol.EventSessionRemove, s.ID, map[string]any{"sessionId": s.ID})
@@ -695,6 +833,7 @@ func (h *Hub) hydrateSessionHistory(ctx context.Context, sess protocol.AgentSess
 		if err := cl.CallRPC(ctx, sess.MachineID, "fetchHistory", cluster.FetchHistoryParams{
 			ProviderID:     sess.Provider,
 			PaneID:         sess.PaneID,
+			AgentPID:       meta.agentPID,
 			SessionID:      ref.SessionID,
 			TranscriptPath: ref.TranscriptPath,
 			Cwd:            sess.Cwd,
@@ -703,6 +842,13 @@ func (h *Hub) hydrateSessionHistory(ctx context.Context, sess protocol.AgentSess
 			return
 		}
 		entries = res.Entries
+		if res.Source != "" && ref.TranscriptPath == "" {
+			h.mu.Lock()
+			m2 := h.liveMeta[sess.ID]
+			m2.transcriptPath = res.Source
+			h.liveMeta[sess.ID] = m2
+			h.mu.Unlock()
+		}
 	}
 
 	if len(entries) == 0 {
@@ -922,6 +1068,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 		switch e.Role {
 		case "user":
 			sawNewTurnActivity = true
+			h.resetIdleScreenStreak(sessionID)
 			if h.consumeInjectedEcho(sessionID, e.Text) {
 				sess.Status = protocol.StatusRunning
 				sess.Preview = provider.ClipLine(e.Text, 80)
@@ -941,6 +1088,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 
 		case "thinking", "tool", "tool_result":
 			sawNewTurnActivity = true
+			h.resetIdleScreenStreak(sessionID)
 			itemID := h.nextID("tl")
 			status := "ok"
 			if e.IsError {
@@ -2064,6 +2212,7 @@ func (h *Hub) ingestNormalizedHook(ctx context.Context, raw map[string]any) (boo
 
 	case provider.HookUserPrompt, provider.HookToolUse:
 		h.clearAutoDrainGuard(sess.ID)
+		h.resetIdleScreenStreak(sess.ID)
 		sess.Status = protocol.StatusRunning
 		if norm.Summary != "" {
 			sess.Preview = norm.Summary

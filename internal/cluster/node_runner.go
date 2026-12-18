@@ -25,6 +25,7 @@ import (
 	"github.com/fingergohappy/siligod/internal/proc"
 	"github.com/fingergohappy/siligod/internal/protocol"
 	"github.com/fingergohappy/siligod/internal/provider"
+	"github.com/fingergohappy/siligod/internal/usage"
 	"github.com/fingergohappy/siligod/internal/watcher"
 )
 
@@ -434,24 +435,70 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 			if hit == nil {
 				continue
 			}
-			supportsNow := false
-			if prov := r.opts.Registry.Get(hit.ProviderID); prov != nil {
-				supportsNow = prov.SendNowCapability(r.opts.Env).SupportsTrigger
+			det := RemoteDetectedPane{
+				PaneID:        p.ID,
+				PanePID:       p.Pid,
+				PaneTTY:       p.Tty,
+				Session:       p.Session,
+				Window:        p.Window,
+				WindowName:    p.WindowName,
+				Index:         p.Index,
+				Cwd:           p.Cwd,
+				ProviderID:    hit.ProviderID,
+				ProviderLabel: hit.Label,
+				AgentPID:      hit.PID,
+				Branch:        gitdiff.ReadBranchFast(p.Cwd),
 			}
-			out = append(out, RemoteDetectedPane{
-				PaneID:          p.ID,
-				PanePID:         p.Pid,
-				PaneTTY:         p.Tty,
-				Session:         p.Session,
-				Window:          p.Window,
-				WindowName:      p.WindowName,
-				Index:           p.Index,
-				Cwd:             p.Cwd,
-				ProviderID:      hit.ProviderID,
-				ProviderLabel:   hit.Label,
-				AgentPID:        hit.PID,
-				SupportsSendNow: supportsNow,
-			})
+			if prov := r.opts.Registry.Get(hit.ProviderID); prov != nil {
+				det.SupportsSendNow = prov.SendNowCapability(r.opts.Env).SupportsTrigger
+				if ns := prov.ResolveNativeSession(ctx, p.ID, hit.PID, p.Cwd, false, r.opts.Env); ns != nil {
+					det.SessionID = ns.SessionID
+					det.TranscriptPath = ns.TranscriptPath
+				}
+				if det.TranscriptPath == "" {
+					if ns := prov.ResolveNativeSession(ctx, p.ID, hit.PID, p.Cwd, true, r.opts.Env); ns != nil {
+						if det.SessionID == "" {
+							det.SessionID = ns.SessionID
+						}
+						if ns.TranscriptPath != "" {
+							det.TranscriptPath = ns.TranscriptPath
+							det.TranscriptFallback = true
+						}
+					}
+				}
+				if capper, ok := r.opts.Mux.(mux.Capturer); ok {
+					if screen, capErr := capper.CapturePane(ctx, p.ID, 30, true); capErr == nil && screen != "" {
+						if u := usage.ParseFromScreen(screen, string(hit.ProviderID), usage.ParseOptions{}); u != nil {
+							if u.ContextUsedPct != nil {
+								pct := *u.ContextUsedPct
+								det.CtxPct = &pct
+							}
+							if qt, qp := usage.FormatQuotaText(u); qt != "" {
+								det.QuotaText = qt
+								det.QuotaPct = qp
+							}
+						}
+						if ms, msErr := prov.InspectModelState(ctx, p.ID, screen, det.TranscriptPath, r.opts.Env); msErr == nil {
+							det.ModelID = ms.CurrentModelID
+							if ms.CurrentModelLabel != "" {
+								det.ModelLabel = ms.CurrentModelLabel
+								det.ModelShort = ms.CurrentModelLabel
+								for _, opt := range ms.Models {
+									if (opt.ID == ms.CurrentModelID || opt.Label == ms.CurrentModelLabel) && opt.ShortLabel != "" {
+										det.ModelShort = opt.ShortLabel
+										break
+									}
+								}
+							}
+							det.Effort = ms.CurrentEffort
+						}
+						busy, interrupted := usage.DetectScreenActivity(screen, string(hit.ProviderID))
+						det.ScreenBusy = &busy
+						det.ScreenInterrupted = interrupted
+					}
+				}
+			}
+			out = append(out, det)
 		}
 		return out, nil
 
@@ -604,6 +651,22 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 		prov := r.opts.Registry.Get(p.ProviderID)
 		if prov == nil {
 			return nil, fmt.Errorf("unknown provider %q", p.ProviderID)
+		}
+		if p.TranscriptPath == "" {
+			if ns := prov.ResolveNativeSession(ctx, p.PaneID, p.AgentPID, p.Cwd, false, r.opts.Env); ns != nil {
+				if p.SessionID == "" {
+					p.SessionID = ns.SessionID
+				}
+				p.TranscriptPath = ns.TranscriptPath
+			}
+		}
+		if p.TranscriptPath == "" {
+			if ns := prov.ResolveNativeSession(ctx, p.PaneID, p.AgentPID, p.Cwd, true, r.opts.Env); ns != nil {
+				if p.SessionID == "" {
+					p.SessionID = ns.SessionID
+				}
+				p.TranscriptPath = ns.TranscriptPath
+			}
 		}
 		entries, src, err := prov.FetchHistory(ctx, provider.TranscriptRef{
 			PaneID:         p.PaneID,
