@@ -1,0 +1,215 @@
+# siligod
+
+[English](README.md) | **简体中文**
+
+[![Release](https://img.shields.io/github/v/release/fingergohappy/siligod?include_prereleases&style=flat-square)](https://github.com/fingergohappy/siligod/releases)
+[![Build & Release](https://img.shields.io/github/actions/workflow/status/fingergohappy/siligod/release.yml?style=flat-square&label=build%20%26%20release)](https://github.com/fingergohappy/siligod/actions/workflows/release.yml)
+[![Zero CGO](https://img.shields.io/badge/CGO-0%20(%E9%9D%99%E6%80%81%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6)-00ADD8?style=flat-square)](go.mod)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20(amd64%20%2F%20arm64)-555555?style=flat-square)](https://github.com/fingergohappy/siligod/releases)
+
+**`siligod`** 是原生 **SiliGo** iOS 客户端的轻量级、零 CGO Go 后台守护进程。单一静态二进制同时支持 **中心主控（`siligod hub`）** 与 **远端工作节点（`siligod node`）** 双角色，用于在 Linux 与 macOS 多台机器上自动发现、实时监听、汇总并操控 `tmux` 中运行中的 **agy**、**Claude Code**、**Codex**、**Pi** 编码 Agent 会话。
+
+---
+
+## 系统架构
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│  SiliGo iOS 客户端（iPhone / iPad）                                       │
+│  REST 控制面 + WebSocket 实时事件/终端流 + APNs 锁屏审批 / 灵动岛         │
+└───────────────────────────────▲─────────────────────────────────────────┘
+                                │ 局域网 / Tailscale（直接输 IP + 密码 / TLS）
+┌───────────────────────────────┴─────────────────────────────────────────┐
+│  siligod hub（Linux / macOS — 零 CGO 单二进制 + SQLite WAL）             │
+│   • 自动发现本机 tmux 会话（agy / claude / codex / pi）                   │
+│   • 对话时间线监听、结构化 Git Diff、智能队列自动出队                     │
+│   • 按需订阅 tmux -CC 真终端实时流（多端引用计数扇出 + 自适应缩放）       │
+│   • 多端在线感知与离线推送分流（APNs / Push Relay / Bark）                │
+└───────────▲─────────────────────────────────────────▲───────────────────┘
+            │ HMAC 鉴权长连接（/ws/node）               │ HTTPS POST /v1/notify
+┌───────────┴─────────────────────────┐   ┌───────────┴───────────────────┐
+│  siligod node（远端 Linux / macOS）  │   │  可选无状态 Push Relay        │
+│   • 桥接远端 tmux 与四家 Agent       │   │  （deploy/push-relay CF Worker）│
+│   • 本机 Git Diff 与媒体收件箱       │   └───────────────────────────────┘
+└─────────────────────────────────────┘
+```
+
+---
+
+## 核心特性
+
+- **100% 原生 Harness 直连**：不重写 Agent 循环、不套壳无头 API，直接接管 `tmux` 里运行中的真实 **agy**、**Claude Code**、**Codex**、**Pi** 会话；完整保留原生 MCP、Skills、Hooks、子代理、上下文与额度信息，桌面终端与手机端无缝接力。
+- **零 CGO 单文件静态二进制**：严格 `CGO_ENABLED=0`，使用纯 Go SQLite WAL（`modernc.org/sqlite`），开箱支持 Linux 与 macOS（`amd64` / `arm64`），单文件约 15–20 MB，无外部运行时依赖。
+- **实时事件流与真终端镜像**：全局单调递增 `seq` 增量补拉（`GET /v1/ws?after_seq=...`）保证断线不丢消息；按需开启 `tmux -CC` 实时终端流，多端共享引用计数并支持动态 `terminal.resize`。
+- **智能发送队列与跨 Provider 立即发送**：支持 `auto`、`queue`、`cut_in`、`interrupt` 四种投递策略，回合结束自动出队（带并发锁与同回合防重入去重），支持暂停/恢复与统一语义接口 `POST /v1/sessions/{id}/send-now`。
+- **多机集群（单二进制双角色）**：主控跑 `siligod hub`，其余 Linux / macOS 机器跑 `siligod node`，通过 HMAC-SHA256 鉴权 WebSocket（±5 分钟防重放）聚合所有机器上的会话与原始 `tmux` 窗格。
+- **锁屏审批、APNs 推送与灵动岛**：基于 `deviceId` 多端在线感知（前台在线设备自动跳过 APNs，仅离线/锁屏设备收推送），支持 `SILIGO_APPROVAL` 锁屏快捷审批、ActivityKit 灵动岛远程更新与 `410` 失效 Token 自动清理；兼容直连 `.p8` APNs、无状态 Cloudflare Worker Push Relay（`deploy/push-relay/`）与 Bark 兜底。
+- **双向图片/文件传输与 Agent CLI**：iOS 发图自动跨机落盘并把路径注入对应 pane；任意终端 Agent 可通过 `siligod send <文件> --text "..."` 主动把图片/文件发到手机。
+- **开箱即用的系统服务管理**：内置 `siligod service install|start|stop|restart|status`，自动管理 Linux `systemd --user`（内置 Fedora `systemd-oomd` 防误杀配置）与 macOS `launchd` LaunchAgent。
+
+---
+
+## 一键安装
+
+### Linux & macOS（GitHub Release 预构建静态包，推荐）
+
+```bash
+# 一键安装最新正式版到 ~/.local/bin/siligod（自动校验 SHA256）
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash
+```
+
+更多安装选项：
+
+```bash
+# 安装指定版本
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.1.0
+
+# 安装 main 分支最新自动构建版（nightly）
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version nightly
+
+# 安装到自定义目录（如 /usr/local/bin）
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --dir /usr/local/bin
+
+# 安装二进制并顺手注册开机自启用户服务（--service hub 或 --service node）
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --service hub
+```
+
+### 通过 Go 安装
+
+```bash
+CGO_ENABLED=0 go install github.com/fingergohappy/siligod/cmd/siligod@latest
+```
+
+### 本地源码编译
+
+```bash
+git clone https://github.com/fingergohappy/siligod.git
+cd siligod
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/siligod ./cmd/siligod
+siligod version
+```
+
+---
+
+## 快速开始
+
+### 1. 启动主控 Hub
+
+```bash
+siligod hub \
+  --listen 0.0.0.0:7392 \
+  --token <你的访问密码> \
+  --machine-id my-linux
+```
+
+打开 iPhone / iPad 上的 **SiliGo**，直接填写两项即可连接：
+- **服务器地址**：服务器局域网或 Tailscale IP（如 `192.168.1.10` 或 `100.64.0.10`，可省略 `http://` 与默认端口 `:7392`）
+- **访问密码**：`<你的访问密码>`
+
+在终端验证健康检查：
+
+```bash
+curl -s http://127.0.0.1:7392/v1/health
+```
+
+> 暂未运行真实 `tmux` Agent 时，可追加 `--demo` 参数启动内置演示数据体验完整界面。
+
+### 2. 配置为后台常驻服务（可选）
+
+创建环境变量文件 `~/.config/siligod/env`（权限 `0600`）：
+
+```bash
+mkdir -p ~/.config/siligod && chmod 700 ~/.config/siligod
+cat > ~/.config/siligod/env <<'EOF'
+SILIGOD_LISTEN=0.0.0.0:7392
+SILIGOD_TOKEN=请替换为你的强密码
+SILIGOD_MACHINE_ID=my-hub
+# 可选：多机集群共享密钥
+# SILIGOD_CLUSTER_SECRET=请替换为随机集群密钥
+# 可选：无状态 Cloudflare Worker Push Relay（用于 APNs 与灵动岛推送）
+# SILIGOD_PUSH_RELAY_URL=https://your-relay.workers.dev
+# SILIGOD_PUSH_RELAY_TOKEN=请替换为Relay鉴权Token
+EOF
+chmod 600 ~/.config/siligod/env
+
+siligod service install --hub
+siligod service status --hub
+```
+
+### 3. 接入更多机器（`siligod node`）
+
+在其他 Linux / macOS 机器上安装 `siligod` 后，使用与 Hub 相同的 `--cluster-secret` 启动节点：
+
+```bash
+siligod node \
+  --hub ws://<Hub地址>:7392/ws/node \
+  --id mac-mini \
+  --secret <集群密钥>
+```
+
+---
+
+## 配置速查表
+
+所有配置均支持通过环境变量（`~/.config/siligod/env`）或命令行参数传入（命令行参数优先级高于环境变量）：
+
+| 环境变量 | 命令行参数 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `SILIGOD_LISTEN` | `--listen` | `127.0.0.1:7392` | Hub 监听地址（局域网 / Tailscale 建议 `0.0.0.0:7392`） |
+| `SILIGOD_TOKEN` | `--token` | `""` | 客户端访问密码（Bearer Token） |
+| `SILIGOD_MACHINE_ID` | `--machine-id` | 本机主机名 | SiliGo 中显示的主机标识 |
+| `SILIGOD_DB` | `--db` | `~/.local/share/siligod/siligod.db` | SQLite WAL 数据文件路径 |
+| `SILIGOD_PUBLIC_URL` | `--public-url` | `""` | 可选公网或 Tailscale 访问地址 |
+| `SILIGOD_CLUSTER_SECRET` | `--cluster-secret` / `--secret` | `""` | Hub ↔ Node `/ws/node` 集群 HMAC 共享密钥 |
+| `SILIGOD_HOOK_SECRET` | `--hook-secret` | `""` | 本机 `/internal/hook` 可选 HMAC 密钥 |
+| `SILIGOD_TLS_CERT` / `SILIGOD_TLS_KEY` | `--tls-cert` / `--tls-key` | `""` | 原生 HTTPS/WSS 证书与私钥（支持零停机热重载） |
+| `SILIGOD_PUSH_RELAY_URL` | — | `""` | 无状态 Push Relay 服务地址（如 Cloudflare Worker） |
+| `SILIGOD_PUSH_RELAY_TOKEN` | — | `""` | Push Relay `POST /v1/notify` 鉴权 Token |
+| `SILIGOD_APNS_KEY_PATH` / `KEY_ID` / `TEAM_ID` / `BUNDLE_ID` | — | `""` | 直连 Apple APNs `.p8` 凭据（勿与 Push Relay 同时开启以免重复推送） |
+| `SILIGOD_DEMO` | `--demo` | `false` | 开启内置演示模式 |
+| `SILIGOD_EVENT_RETENTION` | — | `10000` | 增量回放保留的最近事件条数 |
+| `SILIGOD_HUB_URL` | `--hub`（`node`） | `""` | Hub WebSocket 地址（`ws://` 或 `wss://.../ws/node`） |
+| `SILIGOD_NODE_ID` | `--id`（`node`） | 本机主机名 | 远端节点标识 |
+
+---
+
+## CLI 子命令一览
+
+| 子命令 | 说明 |
+| :--- | :--- |
+| `siligod hub [flags]` | 启动中心 Hub（REST + WebSocket + SQLite WAL + 集群桥接） |
+| `siligod node [flags]` | 启动远端工作节点并连接至 Hub |
+| `siligod service <install\|uninstall\|start\|stop\|restart\|status> [--hub\|--node]` | 管理隔离的 `systemd --user`（Linux）或 `launchd`（macOS）后台服务 |
+| `siligod setup [--provider all\|agy\|claude\|codex\|pi] [--uninstall]` | 安装或卸载隔离的 Agent Hook 配置 |
+| `siligod send [files...] [--text "<msg>"] [flags]` | 从终端 Agent 窗格主动向 iOS 发送图片/文件/文本（默认自动连接该会话） |
+| `siligod attach\|join [--name "<别名>"] [--task "<任务>"] [--pin]` | 主动将当前 Agent 窗格接入 SiliGo 工作台 |
+| `siligod rename "<新名称>" [--task "<任务>"]` | 原地重命名当前 Agent 会话 |
+| `siligod detach\|leave` | 从 SiliGo 断开当前会话（不杀 `tmux` 进程） |
+| `siligod version` | 打印版本、协议版本、Commit 与构建时间 |
+
+---
+
+## 可选：无状态 APNs Push Relay
+
+如希望在不向每台服务器分发 Apple `.p8` 私钥的前提下使用锁屏审批推送与灵动岛远程更新，可部署仓库内置的 Cloudflare Worker：[`deploy/push-relay/README.md`](deploy/push-relay/README.md)。
+
+---
+
+## 开发与自动发布
+
+```bash
+# 运行完整单测（含竞态检测与零 CGO 验证）
+go test -race ./...
+CGO_ENABLED=0 go test ./...
+
+# 本地交叉编译全平台静态二进制
+CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/siligod-linux-amd64 ./cmd/siligod
+CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/siligod-linux-arm64 ./cmd/siligod
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/siligod-darwin-arm64 ./cmd/siligod
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/siligod-darwin-amd64 ./cmd/siligod
+```
+
+- 每次推送到 `main` 分支，GitHub Actions（[`.github/workflows/release.yml`](.github/workflows/release.yml)）会自动跑完测试、交叉编译 4 平台静态包并更新滚动 `nightly` 预发布；
+- 推送版本标签（如 `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`）会自动构建并发布正式 GitHub Release（附带 4 平台 `.tar.gz`、`SHA256SUMS.txt` 与 `install.sh`）。
+
+完整前后端 REST / WebSocket / APNs 协议规范请参阅 [`PROTOCOL.md`](PROTOCOL.md)。

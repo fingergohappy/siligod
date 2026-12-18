@@ -1,0 +1,1262 @@
+package hub
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/fingergohappy/siligod/internal/mux"
+	"github.com/fingergohappy/siligod/internal/protocol"
+	"github.com/fingergohappy/siligod/internal/provider"
+	"github.com/fingergohappy/siligod/internal/provider/builtins"
+	"github.com/fingergohappy/siligod/internal/push"
+	"github.com/fingergohappy/siligod/internal/store"
+)
+
+type spyMux struct {
+	mu           sync.Mutex
+	panes        []mux.PaneInfo
+	sentText     []string
+	sentOpts     []mux.SendTextOptions
+	sentKeys     []string
+	sentRaw      [][]byte
+	resizedTo    [][2]int
+	killedPanes  []string
+	killedSess   []string
+	streamStarts atomic.Int32
+	streamStops  atomic.Int32
+}
+
+func (s *spyMux) ListPanes(_ context.Context) ([]mux.PaneInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]mux.PaneInfo(nil), s.panes...), nil
+}
+
+func (s *spyMux) CreatePane(_ context.Context, opts mux.CreatePaneOpts) (mux.PaneInfo, error) {
+	p := mux.PaneInfo{ID: "%77", Session: opts.Session, WindowName: opts.WindowName, Cwd: opts.Cwd, ForegroundCmd: opts.Command}
+	s.mu.Lock()
+	s.panes = append(s.panes, p)
+	s.mu.Unlock()
+	return p, nil
+}
+
+func (s *spyMux) KillPane(_ context.Context, paneID string) error {
+	s.mu.Lock()
+	s.killedPanes = append(s.killedPanes, paneID)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) SendText(_ context.Context, paneID, text string, _ time.Duration) error {
+	s.mu.Lock()
+	s.sentText = append(s.sentText, paneID+":"+text)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) SendTextWithOpts(_ context.Context, paneID, text string, opts mux.SendTextOptions) error {
+	s.mu.Lock()
+	s.sentText = append(s.sentText, paneID+":"+text)
+	s.sentOpts = append(s.sentOpts, opts)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) SendKey(_ context.Context, paneID string, keys ...string) error {
+	s.mu.Lock()
+	for _, k := range keys {
+		s.sentKeys = append(s.sentKeys, paneID+":"+k)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) SendRawInput(_ context.Context, _ string, data []byte) error {
+	s.mu.Lock()
+	cp := append([]byte(nil), data...)
+	s.sentRaw = append(s.sentRaw, cp)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) CaptureTerminalSnapshot(_ context.Context, paneID string) (mux.TerminalFrame, error) {
+	return mux.TerminalFrame{
+		PaneID:   paneID,
+		Data:     []byte("\x1b[0m\x1b[2J\x1b[Hsnapshot-line\r\n\x1b[0m\x1b[2;1H"),
+		Cols:     120,
+		Rows:     40,
+		Snapshot: true,
+		TS:       time.Now().UTC(),
+	}, nil
+}
+
+func (s *spyMux) ResizePane(_ context.Context, _ string, cols, rows int) error {
+	s.mu.Lock()
+	s.resizedTo = append(s.resizedTo, [2]int{cols, rows})
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *spyMux) StreamOutput(ctx context.Context, paneID string) (<-chan mux.TerminalFrame, error) {
+	s.streamStarts.Add(1)
+	ch := make(chan mux.TerminalFrame, 8)
+	go func() {
+		defer func() {
+			s.streamStops.Add(1)
+			close(ch)
+		}()
+		ch <- mux.TerminalFrame{PaneID: paneID, Data: []byte("live-stream-frame\n"), SeqNo: 1, TS: time.Now().UTC()}
+		<-ctx.Done()
+	}()
+	return ch, nil
+}
+
+func (s *spyMux) CreateSession(ctx context.Context, name, windowName, cwd, command string, _ int) (mux.PaneInfo, string, error) {
+	p, err := s.CreatePane(ctx, mux.CreatePaneOpts{Session: name, WindowName: windowName, Cwd: cwd, Command: command})
+	return p, "created-session", err
+}
+
+func (s *spyMux) CreateWindow(ctx context.Context, session, windowName, cwd, command string, _ int) (mux.PaneInfo, string, error) {
+	p, err := s.CreatePane(ctx, mux.CreatePaneOpts{Session: session, WindowName: windowName, Cwd: cwd, Command: command})
+	return p, "created-window", err
+}
+
+func (s *spyMux) RunCommandInPane(_ context.Context, paneID, command string, _, _ int) (mux.PaneInfo, string, error) {
+	return mux.PaneInfo{ID: paneID}, "$ " + command + "\nok", nil
+}
+
+func (s *spyMux) KillSession(_ context.Context, name string) error {
+	s.mu.Lock()
+	s.killedSess = append(s.killedSess, name)
+	s.mu.Unlock()
+	return nil
+}
+
+type spyNotifier struct {
+	mu      sync.Mutex
+	notifs  []push.Notification
+	targets [][]string
+	hitCh   chan struct{}
+}
+
+func (n *spyNotifier) Notify(_ context.Context, devices []protocol.APNsDeviceRegistration, note push.Notification) error {
+	ids := make([]string, 0, len(devices))
+	for _, d := range devices {
+		ids = append(ids, d.DeviceID)
+	}
+	n.mu.Lock()
+	n.notifs = append(n.notifs, note)
+	n.targets = append(n.targets, ids)
+	n.mu.Unlock()
+	select {
+	case n.hitCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (n *spyNotifier) UpdateLiveActivity(_ context.Context, _ []protocol.APNsDeviceRegistration, _ push.LiveActivityUpdate) error {
+	return nil
+}
+
+func TestMultiClientPresenceAPNsAndRefCountedTerminal(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "multi.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{{ID: "%12", Session: "work", Cwd: "/tmp", ForegroundCmd: "claude"}}}
+	sn := &spyNotifier{hitCh: make(chan struct{}, 8)}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+	h.SetNotifier(sn)
+
+	// Register two devices: iphone (online) and ipad (offline).
+	_, _ = h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{DeviceID: "iphone", APNsToken: "tok-iphone"})
+	_, _ = h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{DeviceID: "ipad", APNsToken: "tok-ipad"})
+
+	// Create a live session.
+	sess, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID: "fedora",
+		Provider:  protocol.ProviderClaude,
+		Cwd:       "/tmp",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// iPhone connects via WS -> online. iPad stays offline.
+	subPhone, _, cancelPhone := h.SubscribeEventsWithDevice("iphone")
+	h.SetClientFocus(subPhone, sess.ID)
+
+	// Trigger Claude permission hook -> should push APNs ONLY to offline iPad, skipping online iPhone!
+	if err := h.IngestHook(ctx, map[string]any{
+		"provider":          "claude",
+		"hook_event_name":   "Notification",
+		"notification_type": "permission_prompt",
+		"message":           "Allow git push?",
+		"paneId":            sess.PaneID,
+	}); err != nil {
+		t.Fatalf("IngestHook permission: %v", err)
+	}
+
+	select {
+	case <-sn.hitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for APNs notification to offline iPad")
+	}
+
+	sn.mu.Lock()
+	if len(sn.targets) != 1 || len(sn.targets[0]) != 1 || sn.targets[0][0] != "ipad" {
+		t.Fatalf("expected APNs ONLY for offline [ipad], got %v", sn.targets)
+	}
+	if sn.notifs[0].Category != push.CategoryApproval {
+		t.Fatalf("expected SILIGO_APPROVAL, got %q", sn.notifs[0].Category)
+	}
+	sn.mu.Unlock()
+
+	// Disconnect iPhone -> now BOTH devices are offline; trigger error hook -> both receive APNs!
+	cancelPhone()
+	_ = h.IngestHook(ctx, map[string]any{
+		"provider":        "claude",
+		"hook_event_name": "StopFailure",
+		"error":           "rate_limit",
+		"paneId":          sess.PaneID,
+	})
+	select {
+	case <-sn.hitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for APNs notification to both offline devices")
+	}
+	sn.mu.Lock()
+	if len(sn.targets) != 2 || len(sn.targets[1]) != 2 {
+		t.Fatalf("expected APNs for both offline devices, got %v", sn.targets)
+	}
+	sn.mu.Unlock()
+
+	// Duplicate approval conflict check.
+	boot, _ := h.Bootstrap(ctx)
+	if len(boot.PendingApprovals) != 1 {
+		t.Fatalf("expected 1 pending approval, got %d", len(boot.PendingApprovals))
+	}
+	permID := boot.PendingApprovals[0].PermID
+	if _, err := h.ResolveApproval(ctx, sess.ID, protocol.ApproveRequest{PermID: permID, Decision: "allow"}); err != nil {
+		t.Fatalf("first ResolveApproval: %v", err)
+	}
+	if _, err := h.ResolveApproval(ctx, sess.ID, protocol.ApproveRequest{PermID: permID, Decision: "allow"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate approval, got %v", err)
+	}
+
+	// Ref-counted shared terminal stream: 2 subscribers -> 1 StreamOutput start.
+	_, ch1, cancelT1 := h.SubscribeTerminal(sess.ID)
+	_, ch2, cancelT2 := h.SubscribeTerminal(sess.ID)
+
+	select {
+	case <-ch1:
+	case <-time.After(time.Second):
+		t.Fatal("expected terminal frame on subscriber 1")
+	}
+	_ = ch2
+	if sm.streamStarts.Load() != 1 {
+		t.Fatalf("expected exactly 1 underlying StreamOutput for 2 subscribers, got %d", sm.streamStarts.Load())
+	}
+
+	// Unsubscribing 1st subscriber must NOT stop underlying stream.
+	cancelT1()
+	time.Sleep(50 * time.Millisecond)
+	if sm.streamStops.Load() != 0 {
+		t.Fatalf("stream stopped prematurely while 2nd subscriber active")
+	}
+
+	// Unsubscribing 2nd subscriber cancels underlying stream.
+	cancelT2()
+	deadline := time.Now().Add(time.Second)
+	for sm.streamStops.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sm.streamStops.Load() != 1 {
+		t.Fatalf("expected underlying stream to stop after last subscriber unsubscribed")
+	}
+}
+
+func TestLiveSyncReapAndAgyCutInAndRawTmux(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "live.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	sm := &spyMux{
+		panes: []mux.PaneInfo{
+			{ID: "%10", Session: "work", Window: 0, WindowName: "dev", Index: 0, ForegroundCmd: "agy", Cwd: "/tmp/proj"},
+			{ID: "%11", Session: "work", Window: 1, WindowName: "shell", Index: 0, ForegroundCmd: "zsh", Cwd: "/tmp/ops"},
+		},
+	}
+	h := New(st, "fedora")
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	// Sync discovers 1 agy session + 1 bare pane.
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes: %v", err)
+	}
+	boot, _ := h.Bootstrap(ctx)
+	if len(boot.Sessions) != 1 || boot.Sessions[0].Provider != protocol.ProviderAgy || len(boot.BarePanes) != 1 {
+		t.Fatalf("unexpected sync result: sessions=%d bare=%d", len(boot.Sessions), len(boot.BarePanes))
+	}
+	sid := boot.Sessions[0].ID
+
+	// Send agy cut_in -> should use M-m (Alt+M) submitKeys!
+	if _, err := h.SendPrompt(ctx, sid, protocol.PromptRequest{Text: "urgent", Delivery: protocol.DeliveryCutIn}); err != nil {
+		t.Fatalf("SendPrompt cut_in: %v", err)
+	}
+	sm.mu.Lock()
+	if len(sm.sentOpts) == 0 || len(sm.sentOpts[0].SubmitKeys) != 1 || sm.sentOpts[0].SubmitKeys[0] != "M-m" {
+		t.Fatalf("expected M-m submit key for agy cut_in, got %+v", sm.sentOpts)
+	}
+	sm.mu.Unlock()
+
+	// Remove pane %10 from spyMux -> next SyncLocalPanes reaps the dead session!
+	sm.mu.Lock()
+	sm.panes = sm.panes[1:]
+	sm.mu.Unlock()
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes reap: %v", err)
+	}
+	boot2, _ := h.Bootstrap(ctx)
+	if len(boot2.Sessions) != 0 {
+		t.Fatalf("expected dead session to be reaped, still got %d", len(boot2.Sessions))
+	}
+
+	// Raw tmux operations.
+	created, err := h.CreateTmuxSession(ctx, "fedora", protocol.CreateTmuxSessionRequest{Name: "ops", WindowName: "top", Cwd: "/tmp"})
+	if err != nil || created.Pane.Session != "ops" {
+		t.Fatalf("CreateTmuxSession: %+v err=%v", created, err)
+	}
+	win, err := h.CreateTmuxWindow(ctx, "fedora", protocol.CreateTmuxWindowRequest{Session: "ops", WindowName: "logs"})
+	if err != nil || win.Pane.WindowName != "logs" {
+		t.Fatalf("CreateTmuxWindow: %+v err=%v", win, err)
+	}
+	runRes, err := h.RunTmuxCommand(ctx, "fedora", "%11", protocol.RunTmuxCommandRequest{Command: "uname -a"})
+	if err != nil || runRes.ScreenTail == "" {
+		t.Fatalf("RunTmuxCommand: %+v err=%v", runRes, err)
+	}
+	if err := h.KillTmuxSession(ctx, "fedora", "ops"); err != nil {
+		t.Fatalf("KillTmuxSession: %v", err)
+	}
+}
+
+func TestSessionAttachDetachLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "attach.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{{ID: "%42", Session: "work", Cwd: "/tmp", ForegroundCmd: "claude"}}}
+	sn := &spyNotifier{hitCh: make(chan struct{}, 8)}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+	h.SetNotifier(sn)
+
+	// Register an offline device to verify APNs gating.
+	_, _ = h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{DeviceID: "ipad", APNsToken: "tok-ipad"})
+
+	// Seed an auto-discovered (unattached) session.
+	unattached := protocol.AgentSession{
+		ID:         "sess-fedora-42",
+		Title:      "work",
+		ShortTitle: "work",
+		Provider:   protocol.ProviderClaude,
+		MachineID:  "fedora",
+		PaneID:     "%42",
+		Cwd:        "/tmp",
+		Status:     protocol.StatusIdle,
+		Attached:   false,
+		Queue:      []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, unattached); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	// While attached=false: hooks and chat entries must be ignored (no APNs, no timeline).
+	_ = h.IngestHook(ctx, map[string]any{
+		"provider":          "claude",
+		"hook_event_name":   "Notification",
+		"notification_type": "permission_prompt",
+		"message":           "ignored while unattached",
+		"paneId":            "%42",
+	})
+	h.HandleChatEntries(ctx, unattached.ID, []provider.ChatEntry{{Role: "assistant", Text: "ignored reply"}})
+	tl0, _ := h.Timeline(ctx, unattached.ID, "", 50)
+	if len(tl0.Items) != 0 {
+		t.Fatalf("expected 0 timeline items while unattached, got %d", len(tl0.Items))
+	}
+	sn.mu.Lock()
+	if len(sn.notifs) != 0 {
+		t.Fatalf("expected 0 APNs notifications while unattached, got %d", len(sn.notifs))
+	}
+	sn.mu.Unlock()
+
+	// Attach via PATCH -> hooks & APNs now activate.
+	yes := true
+	attached, err := h.PatchSession(ctx, unattached.ID, protocol.PatchSessionRequest{Attached: &yes})
+	if err != nil || !attached.Attached {
+		t.Fatalf("PatchSession attach: %+v err=%v", attached, err)
+	}
+	_ = h.IngestHook(ctx, map[string]any{
+		"provider":          "claude",
+		"hook_event_name":   "Notification",
+		"notification_type": "permission_prompt",
+		"message":           "Allow deploy?",
+		"paneId":            "%42",
+	})
+	select {
+	case <-sn.hitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected APNs notification after attaching session")
+	}
+
+	// Detach via PATCH -> unreadCount resets, tmux pane is NOT killed, further hooks/chat ignored.
+	no := false
+	detached, err := h.PatchSession(ctx, unattached.ID, protocol.PatchSessionRequest{Attached: &no})
+	if err != nil || detached.Attached || detached.UnreadCount != 0 {
+		t.Fatalf("PatchSession detach: %+v err=%v", detached, err)
+	}
+	sm.mu.Lock()
+	killed := len(sm.killedPanes)
+	sm.mu.Unlock()
+	if killed != 0 {
+		t.Fatalf("detaching session must NOT kill tmux pane, killed=%d", killed)
+	}
+
+	tlBefore, _ := h.Timeline(ctx, unattached.ID, "", 50)
+	_ = h.IngestHook(ctx, map[string]any{
+		"provider":        "claude",
+		"hook_event_name": "StopFailure",
+		"error":           "ignored after detach",
+		"paneId":          "%42",
+	})
+	h.HandleChatEntries(ctx, unattached.ID, []provider.ChatEntry{{Role: "assistant", Text: "ignored after detach"}})
+	tlAfter, _ := h.Timeline(ctx, unattached.ID, "", 50)
+	if len(tlAfter.Items) != len(tlBefore.Items) {
+		t.Fatalf("expected no new timeline items after detach, before=%d after=%d", len(tlBefore.Items), len(tlAfter.Items))
+	}
+	sn.mu.Lock()
+	notifCount := len(sn.notifs)
+	sn.mu.Unlock()
+	if notifCount != 1 {
+		t.Fatalf("expected no additional APNs after detach, got total=%d", notifCount)
+	}
+}
+
+func TestPatchAttachCustomTitleAPNsAndBarePaneCreate(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "rename.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{
+		{ID: "%42", Session: "work", Cwd: "/tmp/silico", ForegroundCmd: "claude"},
+		{ID: "%21", Session: "ops", Window: 0, Index: 2, Cwd: "~/deploy/app", ForegroundCmd: "zsh"},
+	}}
+	sn := &spyNotifier{hitCh: make(chan struct{}, 8)}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+	h.SetNotifier(sn)
+
+	_, _ = h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{DeviceID: "ipad", APNsToken: "tok-ipad"})
+
+	// Seed an unattached session + a bare pane.
+	if err := st.UpsertSession(ctx, protocol.AgentSession{
+		ID:         "sess-fedora-42",
+		Title:      "silico",
+		ShortTitle: "silico",
+		Provider:   protocol.ProviderClaude,
+		MachineID:  "fedora",
+		PaneID:     "%42",
+		Cwd:        "/tmp/silico",
+		Status:     protocol.StatusIdle,
+		Attached:   false,
+		Queue:      []protocol.QueuedPrompt{},
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	h.mu.Lock()
+	h.barePanes["fedora:%21"] = protocol.BarePane{
+		ID:        "fedora:%21",
+		MachineID: "fedora",
+		PaneID:    "%21",
+		PaneCoord: "ops:0.2 (%21)",
+		Proc:      "zsh",
+		Cwd:       "~/deploy/app",
+	}
+	h.mu.Unlock()
+
+	// Combined connect + custom rename in one PATCH request.
+	yes, pinned, muted, unread := true, true, false, 0
+	title := "silico · Go 单测补齐"
+	shortTitle := "silico"
+	taskTitle := "Go 单测补齐"
+	patched, err := h.PatchSession(ctx, "sess-fedora-42", protocol.PatchSessionRequest{
+		Attached:    &yes,
+		Title:       &title,
+		ShortTitle:  &shortTitle,
+		TaskTitle:   &taskTitle,
+		Pinned:      &pinned,
+		Muted:       &muted,
+		UnreadCount: &unread,
+	})
+	if err != nil {
+		t.Fatalf("PatchSession combined: %v", err)
+	}
+	if !patched.Attached || !patched.Pinned || patched.Muted || patched.Title != title || patched.ShortTitle != shortTitle || patched.TaskTitle != taskTitle {
+		t.Fatalf("unexpected patched session: %+v", patched)
+	}
+
+	// Trigger permission hook -> APNs title must prioritize custom name ("Go 单测补齐 · fedora").
+	_ = h.IngestHook(ctx, map[string]any{
+		"provider":          "claude",
+		"hook_event_name":   "Notification",
+		"notification_type": "permission_prompt",
+		"message":           "Allow go test?",
+		"paneId":            "%42",
+	})
+	select {
+	case <-sn.hitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for APNs with custom title")
+	}
+	sn.mu.Lock()
+	gotTitle := sn.notifs[0].Title
+	sn.mu.Unlock()
+	if gotTitle != "Go 单测补齐 · fedora · 需要授权" {
+		t.Fatalf("expected APNs title to prioritize custom name, got %q", gotTitle)
+	}
+
+	// Launch agent inside existing bare shell pane (%21) omitting cwd -> auto-fills cwd & paneCoord, defaults attached=true, removes bare pane.
+	created, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID: "fedora",
+		PaneID:    "%21",
+		Provider:  protocol.ProviderClaude,
+		Title:     "部署检查",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession in bare pane: %v", err)
+	}
+	if !created.Attached || created.Title != "部署检查" || created.Cwd != "~/deploy/app" || created.PaneCoord != "ops:0.2 (%21)" {
+		t.Fatalf("unexpected bare-pane created session: %+v", created)
+	}
+	boot, _ := h.Bootstrap(ctx)
+	for _, bp := range boot.BarePanes {
+		if bp.PaneID == "%21" {
+			t.Fatalf("expected bare pane %%21 to be removed after CreateSession")
+		}
+	}
+}
+
+func TestTimelineBackfillPaginationAndDedup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "hist.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Write a synthetic agy transcript.jsonl with 65 turns (130 user+assistant entries).
+	tp := filepath.Join(dir, "transcript.jsonl")
+	var b strings.Builder
+	step := 0
+	for i := 1; i <= 65; i++ {
+		ts := fmt.Sprintf("2026-12-17T07:%02d:%02dZ", i/60, i%60)
+		fmt.Fprintf(&b, `{"step_index":%d,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":%q,"content":"<USER_REQUEST>\nquestion %d\n</USER_REQUEST>"}`+"\n", step, ts, i)
+		step++
+		fmt.Fprintf(&b, `{"step_index":%d,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"content":"answer %d"}`+"\n", step, ts, i)
+		step++
+	}
+	if err := os.WriteFile(tp, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	h := New(st, "fedora")
+	h.SetProviders(builtins.DefaultRegistry())
+
+	sid := "sess-fedora-31"
+	if err := st.UpsertSession(ctx, protocol.AgentSession{
+		ID:         sid,
+		Title:      "silico",
+		ShortTitle: "silico",
+		Provider:   protocol.ProviderAgy,
+		MachineID:  "fedora",
+		PaneID:     "%31",
+		Cwd:        dir,
+		Status:     protocol.StatusIdle,
+		Attached:   true,
+		Queue:      []protocol.QueuedPrompt{},
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	h.mu.Lock()
+	h.liveMeta[sid] = liveSessionMeta{transcriptPath: tp}
+	h.mu.Unlock()
+
+	// Pre-populate 2 recent live items matching turn #65 (overlap dedup test).
+	isFinal := true
+	_ = st.AppendTimelineItem(ctx, sid, protocol.TimelineItem{
+		ID:     "live-u65",
+		Type:   protocol.TimelineUser,
+		TS:     "2026-12-17T07:01:05Z",
+		Text:   "question 65",
+		Origin: "iphone",
+	})
+	_ = st.AppendTimelineItem(ctx, sid, protocol.TimelineItem{
+		ID:       "live-a65",
+		Type:     protocol.TimelineAssistant,
+		TS:       "2026-12-17T07:01:05Z",
+		Markdown: "answer 65",
+		IsFinal:  &isFinal,
+	})
+
+	// Page 1: newest 50 items, hasMore == true, ends cleanly with live-u65 / live-a65 (no dupes!).
+	p1, err := h.Timeline(ctx, sid, "", 50)
+	if err != nil || len(p1.Items) != 50 || !p1.HasMore {
+		t.Fatalf("page1: len=%d hasMore=%v err=%v", len(p1.Items), p1.HasMore, err)
+	}
+	if p1.Items[48].ID != "live-u65" || p1.Items[49].ID != "live-a65" {
+		t.Fatalf("expected trailing live items preserved, got %+v %+v", p1.Items[48], p1.Items[49])
+	}
+	if p1.Items[47].Markdown != "answer 64" {
+		t.Fatalf("expected turn 64 immediately before live turn 65 (deduped), got %+v", p1.Items[47])
+	}
+
+	// Page 2: next older 50 items, hasMore == true.
+	p2, err := h.Timeline(ctx, sid, p1.Items[0].ID, 50)
+	if err != nil || len(p2.Items) != 50 || !p2.HasMore {
+		t.Fatalf("page2: len=%d hasMore=%v err=%v", len(p2.Items), p2.HasMore, err)
+	}
+
+	// Page 3: remaining 30 items (130 total - 50 - 50), hasMore == false.
+	p3, err := h.Timeline(ctx, sid, p2.Items[0].ID, 50)
+	if err != nil || len(p3.Items) != 30 || p3.HasMore {
+		t.Fatalf("page3: len=%d hasMore=%v err=%v", len(p3.Items), p3.HasMore, err)
+	}
+	if p3.Items[0].Text != "question 1" {
+		t.Fatalf("expected oldest item to be question 1, got %+v", p3.Items[0])
+	}
+}
+
+func TestPromptEchoDedup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "echo.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{{ID: "%31", Session: "wechat", Cwd: "/tmp", ForegroundCmd: "agy"}}}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	sess, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID: "fedora",
+		PaneID:    "%31",
+		Provider:  protocol.ProviderAgy,
+		Cwd:       "/tmp",
+		Title:     "silico",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// 1. Send "Hello" from iPhone -> immediately appends origin="iphone".
+	if _, err := h.SendPrompt(ctx, sess.ID, protocol.PromptRequest{
+		Text:   "Hello",
+		Origin: "iphone",
+	}); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+
+	// 2. Simulate delayed watcher reading "Hello" + assistant reply from transcript.jsonl.
+	h.HandleChatEntries(ctx, sess.ID, []provider.ChatEntry{
+		{Role: "user", Text: "Hello"},
+		{Role: "assistant", Text: "Hi there!"},
+	})
+	tl, err := h.Timeline(ctx, sess.ID, "", 50)
+	if err != nil {
+		t.Fatalf("Timeline: %v", err)
+	}
+	if len(tl.Items) != 2 {
+		t.Fatalf("expected 2 items (no duplicate Hello echo), got %d: %+v", len(tl.Items), tl.Items)
+	}
+	if tl.Items[0].Origin != "iphone" || tl.Items[0].Text != "Hello" || tl.Items[1].Markdown != "Hi there!" {
+		t.Fatalf("unexpected timeline items: %+v", tl.Items)
+	}
+
+	// 3. Subsequent desktop terminal user typing "Hello" again MUST still appear as origin="terminal".
+	h.HandleChatEntries(ctx, sess.ID, []provider.ChatEntry{
+		{Role: "user", Text: "Hello"},
+	})
+	tl2, _ := h.Timeline(ctx, sess.ID, "", 50)
+	if len(tl2.Items) != 3 || tl2.Items[2].Origin != "terminal" || tl2.Items[2].Text != "Hello" {
+		t.Fatalf("expected subsequent terminal Hello to be recorded, got %+v", tl2.Items)
+	}
+
+	// 4. Queued prompt cut_in -> its watcher echo is also deduplicated.
+	pr, err := h.SendPrompt(ctx, sess.ID, protocol.PromptRequest{
+		Text:     "Run tests now",
+		Delivery: protocol.DeliveryQueue,
+	})
+	if err != nil || pr.QueuedItem == nil {
+		t.Fatalf("enqueue prompt: %+v err=%v", pr, err)
+	}
+	if _, err := h.ActOnQueueItem(ctx, sess.ID, pr.QueuedItem.ID, "cut_in"); err != nil {
+		t.Fatalf("ActOnQueueItem cut_in: %v", err)
+	}
+	h.HandleChatEntries(ctx, sess.ID, []provider.ChatEntry{
+		{Role: "user", Text: "Run tests now"},
+	})
+	tl3, _ := h.Timeline(ctx, sess.ID, "", 50)
+	if len(tl3.Items) != 4 || tl3.Items[3].Origin != "queue" || tl3.Items[3].Text != "Run tests now" {
+		t.Fatalf("expected queued cut_in prompt without duplicate echo, got %d items: %+v", len(tl3.Items), tl3.Items)
+	}
+}
+
+func TestSendNowLiveMuxAcrossProviders(t *testing.T) {
+	// Isolate HOME so agy reads default queuedMessages="queue" mode regardless of host settings.
+	t.Setenv("HOME", t.TempDir())
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "sendnow-live.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	agySess := protocol.AgentSession{
+		ID:        "sess-agy-1",
+		Title:     "agy",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%10",
+		Cwd:       "/tmp",
+		Status:    protocol.StatusRunning,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	codexSess := protocol.AgentSession{
+		ID:        "sess-codex-1",
+		Title:     "codex",
+		Provider:  protocol.ProviderCodex,
+		MachineID: "fedora",
+		PaneID:    "%11",
+		Cwd:       "/tmp",
+		Status:    protocol.StatusRunning,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	_ = st.UpsertSession(ctx, agySess)
+	_ = st.UpsertSession(ctx, codexSess)
+
+	// 1. agy SendNow with text -> SubmitKeys ["M-m"] + echo dedup.
+	r1, err := h.SendNow(ctx, agySess.ID, protocol.SendNowRequest{Text: "urgent agy"})
+	if err != nil || r1.Mode != "cut_in_text" {
+		t.Fatalf("agy SendNow text: %+v err=%v", r1, err)
+	}
+	h.HandleChatEntries(ctx, agySess.ID, []provider.ChatEntry{{Role: "user", Text: "urgent agy"}})
+	tlAgy, _ := h.Timeline(ctx, agySess.ID, "", 20)
+	if len(tlAgy.Items) != 1 {
+		t.Fatalf("expected echo dedup on SendNow text, got %d items", len(tlAgy.Items))
+	}
+
+	// 2. codex SendNow with text -> standard Enter (empty SubmitKeys).
+	r2, err := h.SendNow(ctx, codexSess.ID, protocol.SendNowRequest{Text: "urgent codex"})
+	if err != nil || r2.Mode != "cut_in_text" {
+		t.Fatalf("codex SendNow text: %+v err=%v", r2, err)
+	}
+
+	// 3. agy textless native trigger -> sends raw tmux key "M-m".
+	r3, err := h.SendNow(ctx, agySess.ID, protocol.SendNowRequest{})
+	if err != nil || r3.Mode != "native_trigger" {
+		t.Fatalf("agy SendNow native_trigger: %+v err=%v", r3, err)
+	}
+
+	// 4. codex textless with empty queue -> ErrConflict.
+	if _, err := h.SendNow(ctx, codexSess.ID, protocol.SendNowRequest{}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for codex textless SendNow, got %v", err)
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if len(sm.sentOpts) != 2 {
+		t.Fatalf("expected 2 SendTextWithOpts calls, got %d", len(sm.sentOpts))
+	}
+	if len(sm.sentOpts[0].SubmitKeys) != 1 || sm.sentOpts[0].SubmitKeys[0] != "M-m" {
+		t.Fatalf("expected agy SubmitKeys=[M-m], got %+v", sm.sentOpts[0].SubmitKeys)
+	}
+	if len(sm.sentOpts[1].SubmitKeys) != 0 {
+		t.Fatalf("expected codex default Enter (empty SubmitKeys), got %+v", sm.sentOpts[1].SubmitKeys)
+	}
+	if len(sm.sentKeys) != 1 || sm.sentKeys[0] != "%10:M-m" {
+		t.Fatalf("expected raw key %%10:M-m, got %+v", sm.sentKeys)
+	}
+}
+
+func TestVT100TerminalStreamAndRawInput(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "vt100.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	sess := protocol.AgentSession{
+		ID:        "sess-vt-1",
+		Title:     "vt",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%55",
+		Cwd:       "/tmp",
+		Status:    protocol.StatusRunning,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	_ = st.UpsertSession(ctx, sess)
+
+	// First subscriber triggers live stream.
+	_, ch1, cancel1 := h.SubscribeTerminal(sess.ID)
+	defer cancel1()
+	select {
+	case ev := <-ch1:
+		var p protocol.TerminalFramePayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			t.Fatalf("unmarshal frame1: %v", err)
+		}
+		if p.DataBase64 == "" {
+			t.Fatalf("expected non-empty dataBase64 on live frame: %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first subscriber frame")
+	}
+
+	// Second subscriber immediately receives a VT100 initial snapshot with exact cols/rows.
+	_, ch2, cancel2 := h.SubscribeTerminal(sess.ID)
+	defer cancel2()
+	select {
+	case ev := <-ch2:
+		var p protocol.TerminalFramePayload
+		if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			t.Fatalf("unmarshal frame2: %v", err)
+		}
+		if !p.Snapshot || p.Cols != 120 || p.Rows != 40 {
+			t.Fatalf("expected snapshot=true 120x40 for 2nd subscriber, got %+v", p)
+		}
+		raw, err := base64.StdEncoding.DecodeString(p.DataBase64)
+		if err != nil || !strings.HasPrefix(string(raw), "\x1b[0m\x1b[2J\x1b[H") {
+			t.Fatalf("unexpected snapshot bytes: %q err=%v", string(raw), err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 2nd subscriber initial snapshot")
+	}
+
+	// SendTerminalRawInput sends exact bytes without Enter and without fake double-echo.
+	rawIn := []byte{0x1b, '[', 'A', 0xe4, 0xb8, 0xad} // Up arrow + UTF-8 "中"
+	if err := h.SendTerminalRawInput(ctx, sess.ID, rawIn); err != nil {
+		t.Fatalf("SendTerminalRawInput: %v", err)
+	}
+	// SendKeys in live mode must NOT emit fake "[Escape]" double-echo.
+	if err := h.SendKeys(ctx, sess.ID, protocol.SendKeysRequest{Keys: []string{"Esc"}}); err != nil {
+		t.Fatalf("SendKeys: %v", err)
+	}
+	select {
+	case unexpected := <-ch2:
+		t.Fatalf("expected no fake double-echo in live mode, got %s", string(unexpected.Payload))
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	sm.mu.Lock()
+	if len(sm.sentRaw) != 1 || string(sm.sentRaw[0]) != string(rawIn) {
+		sm.mu.Unlock()
+		t.Fatalf("unexpected sentRaw: %+v", sm.sentRaw)
+	}
+	sm.mu.Unlock()
+
+	// ResizeTerminal resizes pane and pushes fresh snapshot frame.
+	if err := h.ResizeTerminal(ctx, sess.ID, 60, 30); err != nil {
+		t.Fatalf("ResizeTerminal: %v", err)
+	}
+	select {
+	case ev := <-ch2:
+		var p protocol.TerminalFramePayload
+		_ = json.Unmarshal(ev.Payload, &p)
+		if !p.Snapshot {
+			t.Fatalf("expected snapshot frame after resize, got %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-resize snapshot")
+	}
+}
+
+type liveActivityAnd410Notifier struct {
+	mu          sync.Mutex
+	laUpdates   []push.LiveActivityUpdate
+	laTargets   [][]string
+	laHitCh     chan struct{}
+	alertHitCh  chan struct{}
+	nextAlertFn func(devices []protocol.APNsDeviceRegistration, n push.Notification) error
+}
+
+func (n *liveActivityAnd410Notifier) Notify(_ context.Context, devices []protocol.APNsDeviceRegistration, note push.Notification) error {
+	var err error
+	if n.nextAlertFn != nil {
+		err = n.nextAlertFn(devices, note)
+	}
+	select {
+	case n.alertHitCh <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+func (n *liveActivityAnd410Notifier) UpdateLiveActivity(_ context.Context, devices []protocol.APNsDeviceRegistration, u push.LiveActivityUpdate) error {
+	ids := make([]string, 0, len(devices))
+	for _, d := range devices {
+		ids = append(ids, d.DeviceID)
+	}
+	n.mu.Lock()
+	n.laUpdates = append(n.laUpdates, u)
+	n.laTargets = append(n.laTargets, ids)
+	n.mu.Unlock()
+	select {
+	case n.laHitCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestRegisterDeviceMerge410CleanupAndLiveActivity(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "push-live.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{{ID: "%55", Session: "work", Cwd: "/tmp", ForegroundCmd: "claude"}}}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	sess, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID: "fedora",
+		Provider:  protocol.ProviderClaude,
+		Cwd:       "/tmp",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// 1. RegisterDevice non-empty field merge.
+	if _, err := h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{
+		DeviceID:    "iphone-1",
+		APNsToken:   "apns-stale",
+		Environment: "sandbox",
+		BarkURL:     "https://api.day.app/test",
+	}); err != nil {
+		t.Fatalf("RegisterDevice apns: %v", err)
+	}
+	if _, err := h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{
+		DeviceID:          "iphone-1",
+		LiveActivityToken: "la-tok-1",
+		SessionID:         sess.ID,
+	}); err != nil {
+		t.Fatalf("RegisterDevice liveactivity: %v", err)
+	}
+	dev, ok, err := st.GetDevice(ctx, "iphone-1")
+	if err != nil || !ok {
+		t.Fatalf("GetDevice: ok=%v err=%v", ok, err)
+	}
+	if dev.APNsToken != "apns-stale" || dev.Environment != "sandbox" || dev.LiveActivityToken != "la-tok-1" || dev.BarkURL != "https://api.day.app/test" {
+		t.Fatalf("expected merged device fields, got %+v", dev)
+	}
+
+	// Also register an online device with LiveActivityToken that must be skipped.
+	_, _ = h.RegisterDevice(ctx, protocol.APNsDeviceRegistration{
+		DeviceID:          "ipad-online",
+		APNsToken:         "apns-ipad",
+		LiveActivityToken: "la-ipad",
+		SessionID:         sess.ID,
+	})
+	_, _, cancelIPad := h.SubscribeEventsWithDevice("ipad-online")
+	defer cancelIPad()
+
+	notif := &liveActivityAnd410Notifier{
+		laHitCh:    make(chan struct{}, 8),
+		alertHitCh: make(chan struct{}, 8),
+		nextAlertFn: func(devices []protocol.APNsDeviceRegistration, _ push.Notification) error {
+			return &push.InvalidTokenError{
+				DeviceID: "iphone-1",
+				Kind:     push.TokenKindAPNs,
+				Token:    "apns-stale",
+				Status:   410,
+				Reason:   "Unregistered",
+			}
+		},
+	}
+	h.SetNotifier(notif)
+
+	// 2. Permission hook triggers both alert (returning 410) and LiveActivity (waiting + pendingAction).
+	if err := h.IngestHook(ctx, map[string]any{
+		"provider":          "claude",
+		"hook_event_name":   "Notification",
+		"notification_type": "permission_prompt",
+		"message":           "Allow rm -rf build?",
+		"paneId":            sess.PaneID,
+	}); err != nil {
+		t.Fatalf("IngestHook permission: %v", err)
+	}
+
+	select {
+	case <-notif.alertHitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for alert push")
+	}
+	select {
+	case <-notif.laHitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LiveActivity waiting update")
+	}
+
+	// Wait briefly for handlePushError to commit ClearDeviceToken.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d, _, _ := st.GetDevice(ctx, "iphone-1")
+		if d.APNsToken == "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	dev, _, _ = st.GetDevice(ctx, "iphone-1")
+	if dev.APNsToken != "" || dev.LiveActivityToken != "la-tok-1" {
+		t.Fatalf("expected 410 to clear only APNsToken and keep LiveActivityToken, got %+v", dev)
+	}
+
+	notif.mu.Lock()
+	if len(notif.laUpdates) != 1 || notif.laUpdates[0].Status != "waiting" || notif.laUpdates[0].Event != "update" ||
+		notif.laUpdates[0].PendingAction == nil || *notif.laUpdates[0].PendingAction != "需要授权" {
+		notif.mu.Unlock()
+		t.Fatalf("unexpected waiting LiveActivity update: %+v", notif.laUpdates)
+	}
+	if len(notif.laTargets[0]) != 1 || notif.laTargets[0][0] != "iphone-1" {
+		notif.mu.Unlock()
+		t.Fatalf("expected LiveActivity ONLY for offline [iphone-1], got %v", notif.laTargets)
+	}
+	notif.mu.Unlock()
+
+	// 3. Final assistant entry transitions to idle and emits event="end".
+	isFinal := true
+	h.HandleChatEntries(ctx, sess.ID, []provider.ChatEntry{
+		{Role: "assistant", Text: "All done!", IsFinal: &isFinal},
+	})
+	select {
+	case <-notif.laHitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LiveActivity end update")
+	}
+	notif.mu.Lock()
+	last := notif.laUpdates[len(notif.laUpdates)-1]
+	notif.mu.Unlock()
+	if last.Status != "idle" || last.Event != "end" {
+		t.Fatalf("expected final LiveActivity status=idle event=end, got %+v", last)
+	}
+}
+
+func TestQueueAutoDrainOnTranscriptFinalHookAndResume(t *testing.T) {
+	// Isolate HOME so agy uses default queuedMessages="queue" mode (where DeliveryCutIn uses M-m, DeliveryAuto uses Enter).
+	t.Setenv("HOME", t.TempDir())
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "queue-autodrain.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	// 1. agy session with 2 queued prompts while running.
+	agySess := protocol.AgentSession{
+		ID:        "sess-fedora-88",
+		Title:     "agy-queue",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%88",
+		Status:    protocol.StatusRunning,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, agySess); err != nil {
+		t.Fatalf("upsert agy session: %v", err)
+	}
+
+	if _, err := h.SendPrompt(ctx, agySess.ID, protocol.PromptRequest{Text: "first queued", Delivery: protocol.DeliveryQueue}); err != nil {
+		t.Fatalf("enqueue first: %v", err)
+	}
+	if _, err := h.SendPrompt(ctx, agySess.ID, protocol.PromptRequest{Text: "second queued", Delivery: protocol.DeliveryQueue}); err != nil {
+		t.Fatalf("enqueue second: %v", err)
+	}
+
+	// Transcript isFinal -> auto-drains ONLY "first queued" using standard Enter (no M-m).
+	isFinal := true
+	h.HandleChatEntries(ctx, agySess.ID, []provider.ChatEntry{
+		{Role: "assistant", Text: "turn 0 done", IsFinal: &isFinal},
+	})
+
+	afterFirst, err := st.GetSession(ctx, agySess.ID)
+	if err != nil {
+		t.Fatalf("get agy session: %v", err)
+	}
+	if afterFirst.Status != protocol.StatusRunning || len(afterFirst.Queue) != 1 || afterFirst.Queue[0].Text != "second queued" {
+		t.Fatalf("expected running with 1 remaining item [second queued], got status=%s queue=%+v", afterFirst.Status, afterFirst.Queue)
+	}
+	sm.mu.Lock()
+	if len(sm.sentText) != 1 || sm.sentText[0] != "%88:first queued" {
+		sm.mu.Unlock()
+		t.Fatalf("unexpected sentText after first drain: %+v", sm.sentText)
+	}
+	if len(sm.sentOpts) != 1 || !sm.sentOpts[0].Enter || len(sm.sentOpts[0].SubmitKeys) != 0 {
+		sm.mu.Unlock()
+		t.Fatalf("expected standard Enter (no M-m SubmitKeys) when draining from idle, got %+v", sm.sentOpts)
+	}
+	sm.mu.Unlock()
+
+	// Immediate trailing HookTurnDone for the same turn must NOT double-drain "second queued" or clobber StatusRunning.
+	if err := h.IngestHook(ctx, map[string]any{
+		"provider":        "agy",
+		"hook_event_name": "AfterAgent",
+		"paneId":          "%88",
+	}); err != nil {
+		t.Fatalf("IngestHook trailing AfterAgent: %v", err)
+	}
+	afterDupHook, _ := st.GetSession(ctx, agySess.ID)
+	if afterDupHook.Status != protocol.StatusRunning || len(afterDupHook.Queue) != 1 {
+		t.Fatalf("expected trailing HookTurnDone suppressed, got status=%s queue=%+v", afterDupHook.Status, afterDupHook.Queue)
+	}
+
+	// Once first queued prompt's user echo arrives and completes, "second queued" immediately auto-drains.
+	h.HandleChatEntries(ctx, agySess.ID, []provider.ChatEntry{
+		{Role: "user", Text: "first queued"},
+		{Role: "assistant", Text: "turn 1 done", IsFinal: &isFinal},
+	})
+	afterSecond, _ := st.GetSession(ctx, agySess.ID)
+	if afterSecond.Status != protocol.StatusRunning || len(afterSecond.Queue) != 0 {
+		t.Fatalf("expected second queued item drained, got status=%s queue=%+v", afterSecond.Status, afterSecond.Queue)
+	}
+	sm.mu.Lock()
+	if len(sm.sentText) != 2 || sm.sentText[1] != "%88:second queued" {
+		sm.mu.Unlock()
+		t.Fatalf("expected 2nd sentText=second queued, got %+v", sm.sentText)
+	}
+	sm.mu.Unlock()
+
+	// 2. Reverse order dedup on claude session: HookTurnDone drains item 1, trailing Transcript isFinal must NOT drain item 2.
+	claudeSess := protocol.AgentSession{
+		ID:        "sess-fedora-89",
+		Title:     "claude-queue",
+		Provider:  protocol.ProviderClaude,
+		MachineID: "fedora",
+		PaneID:    "%89",
+		Status:    protocol.StatusRunning,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, claudeSess); err != nil {
+		t.Fatalf("upsert claude session: %v", err)
+	}
+	_, _ = h.SendPrompt(ctx, claudeSess.ID, protocol.PromptRequest{Text: "claude q1", Delivery: protocol.DeliveryQueue})
+	_, _ = h.SendPrompt(ctx, claudeSess.ID, protocol.PromptRequest{Text: "claude q2", Delivery: protocol.DeliveryQueue})
+
+	if err := h.IngestHook(ctx, map[string]any{
+		"provider":        "claude",
+		"hook_event_name": "Stop",
+		"paneId":          "%89",
+	}); err != nil {
+		t.Fatalf("IngestHook claude Stop: %v", err)
+	}
+	// Trailing Transcript isFinal from the same completed turn.
+	h.HandleChatEntries(ctx, claudeSess.ID, []provider.ChatEntry{
+		{Role: "assistant", Text: "claude turn 0 done", IsFinal: &isFinal},
+	})
+	afterClaude, _ := st.GetSession(ctx, claudeSess.ID)
+	if afterClaude.Status != protocol.StatusRunning || len(afterClaude.Queue) != 1 || afterClaude.Queue[0].Text != "claude q2" {
+		t.Fatalf("expected reverse-order dedup to keep [claude q2] and status=running, got status=%s queue=%+v", afterClaude.Status, afterClaude.Queue)
+	}
+
+	// 3. ControlQueue("resume") auto-drains when session is idle.
+	idleSess := protocol.AgentSession{
+		ID:        "sess-fedora-90",
+		Title:     "resume-queue",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%90",
+		Status:    protocol.StatusIdle,
+		Attached:  true,
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, idleSess); err != nil {
+		t.Fatalf("upsert idle session: %v", err)
+	}
+	if _, err := h.ControlQueue(ctx, idleSess.ID, "pause"); err != nil {
+		t.Fatalf("pause queue: %v", err)
+	}
+	if _, err := h.SendPrompt(ctx, idleSess.ID, protocol.PromptRequest{Text: "resume item", Delivery: protocol.DeliveryQueue}); err != nil {
+		t.Fatalf("enqueue resume item: %v", err)
+	}
+	resumed, err := h.ControlQueue(ctx, idleSess.ID, "resume")
+	if err != nil {
+		t.Fatalf("resume queue: %v", err)
+	}
+	if resumed.QueuePaused || len(resumed.Queue) != 0 || resumed.Status != protocol.StatusRunning {
+		t.Fatalf("expected resume on idle to auto-drain immediately, got paused=%v status=%s queue=%+v", resumed.QueuePaused, resumed.Status, resumed.Queue)
+	}
+	sm.mu.Lock()
+	lastIdx := len(sm.sentText) - 1
+	if lastIdx < 0 || sm.sentText[lastIdx] != "%90:resume item" || len(sm.sentOpts[lastIdx].SubmitKeys) != 0 {
+		sm.mu.Unlock()
+		t.Fatalf("expected resume item injected with standard Enter, got text=%v opts=%+v", sm.sentText, sm.sentOpts)
+	}
+	sm.mu.Unlock()
+}

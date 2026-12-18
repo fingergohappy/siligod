@@ -1,0 +1,304 @@
+package api
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/fingergohappy/siligod/internal/protocol"
+)
+
+var (
+	wsPingInterval = 25 * time.Second
+	wsPongTimeout  = 10 * time.Second
+)
+
+func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
+	var afterSeq int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, protocol.ErrBadRequest, "invalid after_seq parameter", nil)
+			return
+		}
+		afterSeq = n
+	}
+
+	// Native iOS URLSessionWebSocketTask sends no Origin header; auth is enforced by Bearer Token.
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Extract client deviceId for multi-device online presence & per-device APNs filtering.
+	deviceID := strings.TrimSpace(r.Header.Get("X-SiliGo-Device-ID"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.Header.Get("X-Silico-Device-ID"))
+	}
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.URL.Query().Get("device_id"))
+	}
+
+	// Subscribe to live events BEFORE querying persisted replay to eliminate race gaps.
+	subID, liveCh, cancelLive := s.hub.SubscribeEventsWithDevice(deviceID)
+	defer cancelLive()
+
+	// Single outbound channel serialized by one writer goroutine.
+	outCh := make(chan protocol.EventEnvelope, 256)
+	enqueue := func(ev protocol.EventEnvelope) {
+		select {
+		case outCh <- ev:
+		case <-ctx.Done():
+		}
+	}
+
+	// Track per-connection terminal subscriptions so all are cleaned up on disconnect.
+	var termMu sync.Mutex
+	termCancels := make(map[string]context.CancelFunc)
+	cleanupAllTerm := func() {
+		termMu.Lock()
+		for sid, c := range termCancels {
+			c()
+			delete(termCancels, sid)
+		}
+		termMu.Unlock()
+	}
+	defer cleanupAllTerm()
+
+	subscribeTerm := func(sessionID string) {
+		if strings.TrimSpace(sessionID) == "" {
+			return
+		}
+		termMu.Lock()
+		if _, exists := termCancels[sessionID]; exists {
+			termMu.Unlock()
+			return
+		}
+		subCtx, subCancel := context.WithCancel(ctx)
+		termCancels[sessionID] = subCancel
+		termMu.Unlock()
+
+		_, frameCh, cancelHubSub := s.hub.SubscribeTerminal(sessionID)
+		go func() {
+			defer cancelHubSub()
+			for {
+				select {
+				case <-subCtx.Done():
+					return
+				case frame := <-frameCh:
+					enqueue(frame)
+				}
+			}
+		}()
+	}
+
+	unsubscribeTerm := func(sessionID string) {
+		termMu.Lock()
+		if c, ok := termCancels[sessionID]; ok {
+			c()
+			delete(termCancels, sessionID)
+		}
+		termMu.Unlock()
+	}
+
+	// Replay missed events if after_seq > 0.
+	var lastSentSeq int64
+	if afterSeq > 0 {
+		evResp, err := s.hub.EventsSince(ctx, afterSeq, 1000)
+		if err == nil {
+			if evResp.ResyncRequired {
+				payload, _ := json.Marshal(protocol.ResyncRequiredPayload{
+					AfterSeq:       afterSeq,
+					MinRetainedSeq: evResp.MinRetainedSeq,
+					LatestSeq:      evResp.LatestSeq,
+				})
+				enqueue(protocol.EventEnvelope{
+					Seq:     0,
+					TS:      time.Now().UTC().Format(time.RFC3339),
+					Type:    protocol.EventResyncRequired,
+					Payload: payload,
+				})
+				lastSentSeq = evResp.LatestSeq
+			} else {
+				for _, ev := range evResp.Events {
+					enqueue(ev)
+					if ev.Seq > lastSentSeq {
+						lastSentSeq = ev.Seq
+					}
+				}
+			}
+		}
+	}
+
+	// Forward live durable events strictly newer than lastSentSeq.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-liveCh:
+				if ev.Seq > 0 && ev.Seq <= lastSentSeq {
+					continue
+				}
+				if ev.Seq > lastSentSeq {
+					lastSentSeq = ev.Seq
+				}
+				enqueue(ev)
+			}
+		}
+	}()
+
+	// Dedicated writer goroutine (coder/websocket forbids concurrent writes).
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-outCh:
+				writeCtx, writeCancel := context.WithTimeout(ctx, 10*time.Second)
+				err := wsjson.Write(writeCtx, conn, ev)
+				writeCancel()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	// Periodic WebSocket Ping detects half-open / iOS-suspended TCP connections so onlineClients clears promptly.
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		interval := wsPingInterval
+		timeout := wsPongTimeout
+		if interval <= 0 {
+			return
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(ctx, timeout)
+				err := conn.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					cancel()
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
+	// Reader loop handles upstream client control messages.
+	for {
+		var msg protocol.ClientWSMessage
+		if err := wsjson.Read(ctx, conn, &msg); err != nil {
+			cancel()
+			<-writerDone
+			<-pingDone
+			return
+		}
+		switch msg.Type {
+		case "ping":
+			health, _ := s.hub.Health(ctx)
+			payload, _ := json.Marshal(map[string]any{"latestSeq": health.LatestSeq})
+			enqueue(protocol.EventEnvelope{
+				Seq:     0,
+				TS:      time.Now().UTC().Format(time.RFC3339),
+				Type:    protocol.EventPong,
+				Payload: payload,
+			})
+		case "session.focus":
+			s.hub.SetClientFocus(subID, msg.SessionID)
+		case "terminal.subscribe":
+			subscribeTerm(msg.SessionID)
+		case "terminal.unsubscribe":
+			unsubscribeTerm(msg.SessionID)
+		case "terminal.input":
+			if msg.SessionID != "" {
+				if msg.DataBase64 != "" {
+					if raw, err := base64.StdEncoding.DecodeString(msg.DataBase64); err == nil && len(raw) > 0 {
+						_ = s.hub.SendTerminalRawInput(ctx, msg.SessionID, raw)
+					}
+				} else if len(msg.Keys) > 0 || msg.Text != "" {
+					_ = s.hub.SendKeys(ctx, msg.SessionID, protocol.SendKeysRequest{
+						Keys: msg.Keys,
+						Text: msg.Text,
+					})
+				}
+			}
+		case "terminal.resize":
+			if msg.SessionID != "" && msg.Cols > 0 && msg.Rows > 0 {
+				_ = s.hub.ResizeTerminal(ctx, msg.SessionID, msg.Cols, msg.Rows)
+			}
+		}
+	}
+}
+
+// handleNodeWS delegates to cluster.HubBridge when attached, or falls back to standalone HMAC handshake.
+func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	if s.clusterBridge != nil {
+		s.clusterBridge.HandleNodeWS(w, r)
+		return
+	}
+	nodeID := strings.TrimSpace(r.Header.Get("X-SiliGo-Node-ID"))
+	tsHeader := r.Header.Get("X-SiliGo-Timestamp")
+	sigHeader := r.Header.Get("X-SiliGo-Signature")
+	if nodeID == "" {
+		writeError(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "missing X-SiliGo-Node-ID header", nil)
+		return
+	}
+	if err := VerifyHMAC(s.clusterSecret, nodeID+":"+tsHeader, sigHeader, tsHeader, time.Now(), DefaultMaxHMACSkew); err != nil {
+		writeError(w, http.StatusUnauthorized, protocol.ErrUnauthorized, err.Error(), nil)
+		return
+	}
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+
+	ctx := r.Context()
+	_ = wsjson.Write(ctx, conn, map[string]any{
+		"type":   "node.welcome",
+		"nodeId": nodeID,
+		"ts":     time.Now().UTC().Format(time.RFC3339),
+	})
+
+	// Hold connection open until node closes or context cancels.
+	for {
+		var frame map[string]any
+		if err := wsjson.Read(ctx, conn, &frame); err != nil {
+			return
+		}
+		if frame["type"] == "ping" {
+			_ = wsjson.Write(ctx, conn, map[string]any{
+				"type": "pong",
+				"ts":   time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+	}
+}

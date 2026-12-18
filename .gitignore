@@ -1,0 +1,14 @@
+/siligod
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.crt
+*.key
+.env
+.env.*
+.wrangler/
+node_modules/
+HANDOFF.md
+docs/INTEGRATION.md
+docs/tmux-channel/

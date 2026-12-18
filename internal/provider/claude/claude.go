@@ -1,0 +1,596 @@
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/fingergohappy/siligod/internal/protocol"
+	"github.com/fingergohappy/siligod/internal/provider"
+	"github.com/fingergohappy/siligod/internal/usage"
+)
+
+var (
+	claudeSig = provider.DetectSignature{
+		ProviderID: protocol.ProviderClaude,
+		Label:      "Claude Code",
+		Comm:       regexp.MustCompile(`(?i)^claude$`),
+		Args:       regexp.MustCompile(`(?i)(?:^|[/\s])claude(?:\s|$)|@anthropic-ai/claude-code`),
+	}
+	claudeDirPattern  = regexp.MustCompile(`^\.claude-[^/]+$`)
+	claudeEfforts     = []string{"low", "medium", "high", "xhigh", "max"}
+	claudeHaikuEffort = []string{"low", "medium", "high"}
+	claudeValidEffort = []string{"low", "medium", "high", "xhigh", "max", "auto"}
+	claudeObserveEvs  = []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd"}
+	ourClaudeHookRe   = regexp.MustCompile(`siligod(?:-hook\.sh|\s+hook)['"]?\s+--provider\s+claude(?:\s|$)`)
+	claudeStatusSegRe = regexp.MustCompile(`(?i)^(?:Claude\s+)?(Opus|Sonnet|Haiku)(?:\s+[\d.]+)?(?:\s*\([^)]*\))?(?:\s*/\s*(low|medium|high|xhigh|max|auto))?$`)
+	claudeBannerRe    = regexp.MustCompile(`(?i)(?:Claude\s+)?(Opus|Sonnet|Haiku)(?:\s+[\d.]+)?(?:\s*\([^)]*\))?\s+with\s+(low|medium|high|xhigh|max|auto)\s+effort`)
+	claudeModelKeyRe  = regexp.MustCompile(`(?i)^claude-(opus|sonnet|haiku)-(\d+)-(\d+)`)
+	claudeTransModRe  = regexp.MustCompile(`(?i)"model"\s*:\s*"(claude-[^"]+)"`)
+	claudeAnsiRe      = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+)
+
+// Provider implements provider.AgentProvider for Anthropic Claude Code.
+type Provider struct{}
+
+// New creates a Claude Code AgentProvider.
+func New() *Provider { return &Provider{} }
+
+func (p *Provider) ID() protocol.ProviderID { return protocol.ProviderClaude }
+func (p *Provider) DisplayName() string     { return "Claude Code" }
+
+func (p *Provider) Shortcuts() []provider.Shortcut {
+	out := []provider.Shortcut{
+		{ID: "esc", Label: "Esc", Description: "中断生成", Group: "primary", TmuxKeys: []string{"Escape"}, Aliases: []string{"esc", "escape", "stop"}},
+		{ID: "shift_tab", Label: "S-Tab", Description: "切权限模式", Group: "primary", TmuxKeys: []string{"BTab"}, Aliases: []string{"shift-tab", "shift+tab", "s-tab", "btab", "mode"}},
+		{ID: "ctrl_o", Label: "Ctrl+O", Description: "展开详情", Group: "primary", TmuxKeys: []string{"C-o"}, Aliases: []string{"ctrl-o", "ctrl+o", "c-o"}},
+		{ID: "ctrl_c", Label: "Ctrl+C", Description: "强制中断", Group: "primary", TmuxKeys: []string{"C-c"}, Aliases: []string{"ctrl-c", "ctrl+c", "c-c"}},
+	}
+	return append(out, provider.CommonNavShortcuts...)
+}
+
+func (p *Provider) BuiltinCommands() []protocol.SlashCommand {
+	return []protocol.SlashCommand{
+		{Cmd: "/compact", Description: "压缩上下文，释放窗口空间", Group: "builtin"},
+		{Cmd: "/clear", Description: "清空当前会话，重开干净上下文", Group: "builtin"},
+		{Cmd: "/context", Description: "查看当前上下文各部分占用", Group: "builtin"},
+		{Cmd: "/cost", Description: "查看本会话 Token 消耗与费用", Group: "builtin"},
+		{Cmd: "/plan", Description: "切换规划模式", Group: "builtin"},
+		{Cmd: "/review", Description: "审查当前代码变更", Group: "builtin"},
+		{Cmd: "/rewind", Description: "回退到上一个检查点", Group: "builtin"},
+		{Cmd: "/usage", Description: "查看账号额度使用情况", Group: "builtin"},
+		{Cmd: "/status", Description: "查看当前会话与配置状态", Group: "builtin"},
+		{Cmd: "/memory", Description: "查看或管理记忆文件", Group: "builtin"},
+		{Cmd: "/resume", Description: "恢复历史会话", Group: "builtin"},
+	}
+}
+
+// ConfigDirFromEnv returns CLAUDE_CONFIG_DIR or ~/.claude.
+func ConfigDirFromEnv(env provider.EnvMap) string {
+	home := provider.UserHome(env)
+	if custom := strings.TrimSpace(provider.GetEnv(env, "CLAUDE_CONFIG_DIR")); custom != "" {
+		abs, err := filepath.Abs(provider.ExpandTilde(custom, home))
+		if err == nil {
+			return abs
+		}
+		return provider.ExpandTilde(custom, home)
+	}
+	return filepath.Join(home, ".claude")
+}
+
+// ResolveConfigDirs discovers all active Claude config directories (~/.claude, CLAUDE_CONFIG_DIR, ~/.claude-*).
+func ResolveConfigDirs(env provider.EnvMap) []string {
+	home := provider.UserHome(env)
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(dir string) {
+		abs, err := filepath.Abs(dir)
+		if err == nil {
+			dir = abs
+		}
+		id := dir
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			id = real
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, dir)
+	}
+
+	if override := strings.TrimSpace(provider.GetEnv(env, "SILIGOD_CLAUDE_DIRS")); override != "" {
+		for _, part := range strings.FieldsFunc(override, func(r rune) bool { return r == ':' || r == ',' }) {
+			if p := strings.TrimSpace(part); p != "" {
+				add(provider.ExpandTilde(p, home))
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	add(filepath.Join(home, ".claude"))
+	if custom := strings.TrimSpace(provider.GetEnv(env, "CLAUDE_CONFIG_DIR")); custom != "" {
+		add(provider.ExpandTilde(custom, home))
+	}
+	if entries, err := os.ReadDir(home); err == nil {
+		var names []string
+		for _, e := range entries {
+			if claudeDirPattern.MatchString(e.Name()) {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			full := filepath.Join(home, name)
+			info, err := os.Stat(full)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			if fileExists(filepath.Join(full, "settings.json")) || fileExists(filepath.Join(full, ".claude.json")) {
+				add(full)
+			}
+		}
+	}
+	return out
+}
+
+// ConfigDirFromTranscript walks up from a transcript path to find its parent config directory.
+func ConfigDirFromTranscript(transcriptPath string) string {
+	if strings.TrimSpace(transcriptPath) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(transcriptPath)
+	if err != nil {
+		abs = transcriptPath
+	}
+	cur := filepath.Dir(abs)
+	for i := 0; i < 6; i++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return ""
+		}
+		if filepath.Base(parent) == "projects" {
+			return filepath.Dir(parent)
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func (p *Provider) DiscoverCommands(cwd, transcriptPath string, env provider.EnvMap) []protocol.SlashCommand {
+	cfgDir := ConfigDirFromTranscript(transcriptPath)
+	if cfgDir == "" {
+		cfgDir = ConfigDirFromEnv(env)
+	}
+	seen := make(map[string]struct{})
+	var out []protocol.SlashCommand
+
+	var scanCmds func(root string, prefix []string, depth int)
+	scanCmds = func(root string, prefix []string, depth int) {
+		if depth > 3 {
+			return
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			full := filepath.Join(root, e.Name())
+			if e.IsDir() {
+				scanCmds(full, append(slices.Clone(prefix), e.Name()), depth+1)
+				continue
+			}
+			if !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			stem := strings.TrimSuffix(e.Name(), ".md")
+			if strings.EqualFold(stem, "readme") {
+				continue
+			}
+			cmd := "/" + strings.Join(append(slices.Clone(prefix), stem), ":")
+			key := strings.ToLower(cmd)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			meta := provider.ExtractFrontmatter(full)
+			desc := meta.Description
+			if desc == "" {
+				desc = "自定义命令"
+			}
+			out = append(out, protocol.SlashCommand{Cmd: cmd, Description: desc, Group: "prompt"})
+		}
+	}
+
+	scanSkills := func(root string) {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			sf := filepath.Join(root, e.Name(), "SKILL.md")
+			if !fileExists(sf) {
+				continue
+			}
+			cmd := "/" + e.Name()
+			key := strings.ToLower(cmd)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			meta := provider.ExtractFrontmatter(sf)
+			desc := meta.Description
+			if desc == "" {
+				desc = "Skill 快捷命令"
+			}
+			out = append(out, protocol.SlashCommand{Cmd: cmd, Description: desc, Group: "skill"})
+		}
+	}
+
+	if strings.TrimSpace(cwd) != "" {
+		scanCmds(filepath.Join(cwd, ".claude", "commands"), nil, 0)
+		scanSkills(filepath.Join(cwd, ".claude", "skills"))
+	}
+	scanCmds(filepath.Join(cfgDir, "commands"), nil, 0)
+	scanSkills(filepath.Join(cfgDir, "skills"))
+	return out
+}
+
+func (p *Provider) Detect(ctx provider.DetectContext) *provider.DetectResult {
+	return provider.DetectForegroundAgent(ctx, claudeSig)
+}
+
+func (p *Provider) FormatInput(text string, _ bool, _ provider.EnvMap) provider.FormattedInput {
+	normalized := strings.TrimRight(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), " \t\r\n")
+	keys := normalized
+	if keys == "" {
+		keys = text
+	}
+	heavy := strings.Contains(keys, "\n") || len(keys) > 400
+	delay := 150
+	if heavy {
+		delay = 400
+	}
+	return provider.FormattedInput{Keys: keys, Enter: true, EnterDelayMs: delay}
+}
+
+func (p *Provider) SendNowCapability(_ provider.EnvMap) provider.SendNowInfo {
+	return provider.SendNowInfo{SupportsTrigger: false, Label: "立即发送"}
+}
+
+func (p *Provider) DismissQuestionEscCount(_ int) int { return 1 }
+func (p *Provider) WarmModelCatalog(_ provider.EnvMap) {}
+
+func stripOurClaudeHooks(hooks map[string]any) map[string]any {
+	next := make(map[string]any)
+	for event, rawGroups := range hooks {
+		groups, ok := rawGroups.([]any)
+		if !ok {
+			next[event] = rawGroups
+			continue
+		}
+		keptGroups := make([]any, 0, len(groups))
+		for _, g := range groups {
+			gObj, ok := g.(map[string]any)
+			if !ok {
+				keptGroups = append(keptGroups, g)
+				continue
+			}
+			hList, ok := gObj["hooks"].([]any)
+			if !ok {
+				keptGroups = append(keptGroups, g)
+				continue
+			}
+			rest := make([]any, 0, len(hList))
+			for _, h := range hList {
+				if hObj, ok := h.(map[string]any); ok {
+					if cmd, ok := hObj["command"].(string); ok && ourClaudeHookRe.MatchString(cmd) {
+						continue
+					}
+				}
+				rest = append(rest, h)
+			}
+			if len(rest) > 0 {
+				cloned := make(map[string]any, len(gObj))
+				for k, v := range gObj {
+					cloned[k] = v
+				}
+				cloned["hooks"] = rest
+				keptGroups = append(keptGroups, cloned)
+			}
+		}
+		if len(keptGroups) > 0 {
+			next[event] = keptGroups
+		}
+	}
+	return next
+}
+
+func (p *Provider) InstallHook(ctx provider.HookInstallContext) []provider.HookInstallReport {
+	dirs := ResolveConfigDirs(ctx.Env)
+	cmd := provider.FormatHookCommand(ctx.HookScriptPath, string(protocol.ProviderClaude))
+	reports := make([]provider.HookInstallReport, 0, len(dirs))
+
+	for _, dir := range dirs {
+		target := filepath.Join(dir, "settings.json")
+		existed := fileExists(target)
+		doc := provider.LoadJSONObject(target)
+		if doc == nil {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "skipped", Note: "invalid JSON"})
+			continue
+		}
+		current := map[string]any{}
+		if rawHooks, ok := doc["hooks"]; ok && rawHooks != nil {
+			hMap, ok := rawHooks.(map[string]any)
+			if !ok {
+				reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "skipped", Note: "hooks is not an object"})
+				continue
+			}
+			current = hMap
+		}
+
+		next := stripOurClaudeHooks(current)
+		for _, ev := range claudeObserveEvs {
+			group := map[string]any{
+				"hooks": []any{map[string]any{"type": "command", "command": cmd, "timeout": 5}},
+			}
+			if ev == "PreToolUse" {
+				group["matcher"] = "AskUserQuestion"
+			}
+			var existing []any
+			if curList, ok := next[ev].([]any); ok {
+				existing = curList
+			}
+			next[ev] = append(existing, group)
+		}
+
+		beforeRaw, _ := json.Marshal(current)
+		afterRaw, _ := json.Marshal(next)
+		if string(beforeRaw) == string(afterRaw) {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "unchanged"})
+			continue
+		}
+		doc["hooks"] = next
+		if err := provider.BackupAndWriteJSON(target, doc); err != nil {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "skipped", Note: err.Error()})
+			continue
+		}
+		act := "created"
+		if existed {
+			act = "updated"
+		}
+		reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: act})
+	}
+	return reports
+}
+
+func (p *Provider) UninstallHook(ctx provider.HookInstallContext) []provider.HookInstallReport {
+	dirs := ResolveConfigDirs(ctx.Env)
+	reports := make([]provider.HookInstallReport, 0, len(dirs))
+	for _, dir := range dirs {
+		target := filepath.Join(dir, "settings.json")
+		if !fileExists(target) {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "unchanged"})
+			continue
+		}
+		doc := provider.LoadJSONObject(target)
+		if doc == nil {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "skipped", Note: "invalid JSON"})
+			continue
+		}
+		current, ok := doc["hooks"].(map[string]any)
+		if !ok {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "unchanged"})
+			continue
+		}
+		next := stripOurClaudeHooks(current)
+		beforeRaw, _ := json.Marshal(current)
+		afterRaw, _ := json.Marshal(next)
+		if string(beforeRaw) == string(afterRaw) {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "unchanged"})
+			continue
+		}
+		if len(next) > 0 {
+			doc["hooks"] = next
+		} else {
+			delete(doc, "hooks")
+		}
+		if err := provider.BackupAndWriteJSON(target, doc); err != nil {
+			reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "skipped", Note: err.Error()})
+			continue
+		}
+		reports = append(reports, provider.HookInstallReport{ProviderID: protocol.ProviderClaude, Path: target, Action: "removed"})
+	}
+	return reports
+}
+
+func prettifyModelKey(key string) string {
+	m := claudeModelKeyRe.FindStringSubmatch(key)
+	if len(m) != 4 {
+		return ""
+	}
+	tier := strings.ToUpper(m[1][:1]) + strings.ToLower(m[1][1:])
+	return "Claude " + tier + " " + m[2] + "." + m[3]
+}
+
+func (p *Provider) InspectModelState(_ context.Context, _, screenTail, transcriptPath string, env provider.EnvMap) (provider.ModelStateSnapshot, error) {
+	cfgDir := ConfigDirFromTranscript(transcriptPath)
+	if cfgDir == "" {
+		cfgDir = ConfigDirFromEnv(env)
+	}
+	settings := provider.LoadJSONObject(filepath.Join(cfgDir, "settings.json"))
+
+	opusLbl, sonnetLbl, haikuLbl := "Claude Opus", "Claude Sonnet", "Claude Haiku"
+	if ms, ok := settings["modelSettings"].(map[string]any); ok {
+		for k := range ms {
+			lk := strings.ToLower(k)
+			if strings.Contains(lk, "opus") {
+				if lbl := prettifyModelKey(k); lbl != "" {
+					opusLbl = lbl
+				}
+			} else if strings.Contains(lk, "sonnet") {
+				if lbl := prettifyModelKey(k); lbl != "" {
+					sonnetLbl = lbl
+				}
+			} else if strings.Contains(lk, "haiku") {
+				if lbl := prettifyModelKey(k); lbl != "" {
+					haikuLbl = lbl
+				}
+			}
+		}
+	}
+
+	families := []provider.ModelFamilyOption{
+		{ID: "opus", Label: opusLbl, ShortLabel: "Opus", Description: "深度架构与复杂推理（/model opus）", Efforts: claudeEfforts, DefaultEffort: "high"},
+		{ID: "sonnet", Label: sonnetLbl, ShortLabel: "Sonnet", Description: "均衡速度与质量（/model sonnet）", Efforts: claudeEfforts, DefaultEffort: "high"},
+		{ID: "haiku", Label: haikuLbl, ShortLabel: "Haiku", Description: "轻量极速（/model haiku）", Efforts: claudeHaikuEffort, DefaultEffort: "medium"},
+		{ID: "default", Label: "Default（账号默认）", ShortLabel: "Default", Description: "恢复账号默认模型（/model default）", Efforts: claudeEfforts, DefaultEffort: "high"},
+	}
+
+	snap := provider.ModelStateSnapshot{
+		Models:               families,
+		AvailableEfforts:     claudeEfforts,
+		SupportsModelSwitch:  true,
+		SupportsEffortSwitch: true,
+	}
+
+	// 1. Inspect bottom 14 screen lines.
+	clean := claudeAnsiRe.ReplaceAllString(screenTail, "")
+	lines := strings.Split(clean, "\n")
+	checked := 0
+	for i := len(lines) - 1; i >= 0 && checked < 14; i-- {
+		l := strings.TrimSpace(lines[i])
+		if l == "" {
+			continue
+		}
+		checked++
+		if m := claudeBannerRe.FindStringSubmatch(l); len(m) == 3 {
+			snap.CurrentFamilyID = strings.ToLower(m[1])
+			snap.CurrentEffort = strings.ToLower(m[2])
+			break
+		}
+		for _, seg := range strings.Split(strings.ReplaceAll(l, "│", "|"), "|") {
+			seg = strings.TrimSpace(seg)
+			if m := claudeStatusSegRe.FindStringSubmatch(seg); len(m) == 3 {
+				snap.CurrentFamilyID = strings.ToLower(m[1])
+				snap.CurrentModelLabel = strings.TrimSpace(strings.Split(seg, "/")[0])
+				if m[2] != "" {
+					snap.CurrentEffort = strings.ToLower(m[2])
+				}
+				break
+			}
+		}
+		if snap.CurrentFamilyID != "" {
+			break
+		}
+	}
+
+	// 2. Fallback to transcript tail & settings.json.
+	if snap.CurrentFamilyID == "" && transcriptPath != "" {
+		if info, err := os.Stat(transcriptPath); err == nil && info.Size() > 0 {
+			if f, err := os.Open(transcriptPath); err == nil {
+				start := info.Size() - 65536
+				if start < 0 {
+					start = 0
+				}
+				buf := make([]byte, info.Size()-start)
+				n, _ := f.ReadAt(buf, start)
+				_ = f.Close()
+				if ms := claudeTransModRe.FindAllStringSubmatch(string(buf[:n]), -1); len(ms) > 0 {
+					snap.CurrentModelID = ms[len(ms)-1][1]
+				}
+			}
+		}
+	}
+	if snap.CurrentFamilyID == "" && snap.CurrentModelID == "" {
+		if m, ok := settings["model"].(string); ok {
+			snap.CurrentModelID = strings.TrimSpace(m)
+		}
+	}
+	if snap.CurrentFamilyID == "" && snap.CurrentModelID != "" {
+		lm := strings.ToLower(snap.CurrentModelID)
+		switch {
+		case strings.Contains(lm, "opus"):
+			snap.CurrentFamilyID = "opus"
+		case strings.Contains(lm, "sonnet"):
+			snap.CurrentFamilyID = "sonnet"
+		case strings.Contains(lm, "haiku"):
+			snap.CurrentFamilyID = "haiku"
+		}
+	}
+
+	for _, f := range families {
+		if f.ID == snap.CurrentFamilyID {
+			if snap.CurrentModelLabel == "" {
+				snap.CurrentModelLabel = f.Label
+			}
+			snap.AvailableEfforts = f.Efforts
+			break
+		}
+	}
+	if snap.CurrentEffort == "" {
+		if e, ok := settings["effortLevel"].(string); ok && slices.Contains(claudeValidEffort, strings.ToLower(e)) {
+			snap.CurrentEffort = strings.ToLower(e)
+		}
+	}
+	return snap, nil
+}
+
+func (p *Provider) BuildSwitchModelCommand(family provider.ModelFamilyOption, _ string) string {
+	id := strings.TrimSpace(family.ID)
+	if id == "" {
+		return ""
+	}
+	return "/model " + id
+}
+
+func (p *Provider) BuildSwitchEffortCommand(effort string) string {
+	clean := strings.ToLower(strings.TrimSpace(effort))
+	if slices.Contains(claudeValidEffort, clean) {
+		return "/effort " + clean
+	}
+	return ""
+}
+
+// DetectStatusLinePolarity sniffs Claude settings.json statusLine script polarity hints for usage.ParseFromScreen.
+func DetectStatusLinePolarity(transcriptPath string, env provider.EnvMap) usage.ParseOptions {
+	cfgDir := ConfigDirFromTranscript(transcriptPath)
+	if cfgDir == "" {
+		cfgDir = ConfigDirFromEnv(env)
+	}
+	settings := provider.LoadJSONObject(filepath.Join(cfgDir, "settings.json"))
+	if settings == nil {
+		return usage.ParseOptions{}
+	}
+	var cmdStr string
+	switch v := settings["statusLine"].(type) {
+	case string:
+		cmdStr = v
+	case map[string]any:
+		cmdStr, _ = v["command"].(string)
+	}
+	if strings.TrimSpace(cmdStr) == "" {
+		return usage.ParseOptions{}
+	}
+	return usage.ParseOptions{QuotaPolarity: usage.PolarityUsed, CtxPolarity: usage.PolarityUsed}
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
