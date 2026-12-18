@@ -3,8 +3,12 @@ package tmux
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -345,4 +349,78 @@ func TestIsolatedTmuxEndToEndAndControlModeStream(t *testing.T) {
 	if err := drv.KillPane(ctx, pane.ID); err != nil {
 		t.Fatalf("KillPane: %v", err)
 	}
+}
+
+func TestKillPaneReapsStubbornSubtree(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	// Self-protection guard: collectPaneVictims must never return os.Getpid().
+	selfVictims := collectPaneVictims(context.Background(), []mux.PaneInfo{{ID: "%0", Pid: os.Getpid()}})
+	for _, v := range selfVictims {
+		if v.pid == os.Getpid() {
+			t.Fatalf("collectPaneVictims must never include current process %d", os.Getpid())
+		}
+	}
+
+	sock := fmt.Sprintf("siligod-reap-%d", time.Now().UnixNano())
+	drv := NewIsolatedDriver(sock)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cleanCancel()
+		_ = drv.KillServer(cleanCtx)
+	})
+
+	pane, err := drv.CreatePane(ctx, mux.CreatePaneOpts{
+		Session: "reap_test",
+		Cwd:     t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("CreatePane: %v", err)
+	}
+
+	// Start a background child process that ignores both SIGHUP and SIGTERM.
+	cmd := `sh -c 'trap "" HUP TERM; sleep 60; sleep 60' </dev/null >/dev/null 2>&1 & printf 'STUBBORN_PID=%d\n' $!`
+	if err := drv.SendText(ctx, pane.ID, cmd, 50*time.Millisecond); err != nil {
+		t.Fatalf("SendText: %v", err)
+	}
+
+	pidRe := regexp.MustCompile(`STUBBORN_PID=(\d+)`)
+	var childPID int
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		capText, _ := drv.CapturePane(ctx, pane.ID, 30, false)
+		if m := pidRe.FindStringSubmatch(capText); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 1 {
+				childPID = n
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if childPID <= 1 {
+		t.Fatalf("failed to capture stubborn child PID from pane")
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+	})
+	if err := syscall.Kill(childPID, 0); err != nil {
+		t.Fatalf("expected stubborn child PID %d to be alive before KillPane: %v", childPID, err)
+	}
+
+	if err := drv.KillPane(ctx, pane.ID); err != nil {
+		t.Fatalf("KillPane: %v", err)
+	}
+
+	reapDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(reapDeadline) {
+		if err := syscall.Kill(childPID, 0); err != nil {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("expected stubborn child PID %d (ignoring SIGHUP+SIGTERM) to be reaped by KillPane", childPID)
 }

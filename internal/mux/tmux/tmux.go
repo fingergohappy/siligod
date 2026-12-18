@@ -339,28 +339,44 @@ func (d *Driver) CreatePane(ctx context.Context, opts mux.CreatePaneOpts) (mux.P
 	return *pane, nil
 }
 
-// KillPane closes a single pane by paneID.
+// KillPane closes a single pane by paneID and reaps any surviving descendant processes.
 func (d *Driver) KillPane(ctx context.Context, paneID string) error {
 	if !IsPaneID(paneID) {
 		return fmt.Errorf("invalid pane id: %q", paneID)
+	}
+	var victims []paneVictim
+	if pane, err := d.GetPane(ctx, paneID); err == nil && pane != nil {
+		victims = collectPaneVictims(ctx, []mux.PaneInfo{*pane})
 	}
 	_, stderr, err := d.run(ctx, 4*time.Second, "kill-pane", "-t", paneID)
 	if err != nil {
 		return fmt.Errorf("tmux kill-pane %s: %s", paneID, strings.TrimSpace(stderr))
 	}
+	reapPaneVictims(ctx, victims, 600*time.Millisecond)
 	return nil
 }
 
-// KillSession terminates an entire tmux session by exact name.
+// KillSession terminates an entire tmux session by exact name and reaps surviving descendant processes.
 func (d *Driver) KillSession(ctx context.Context, name string) error {
 	clean, err := ValidateName(name)
 	if err != nil {
 		return err
 	}
+	var victims []paneVictim
+	if panes, err := d.ListPanes(ctx); err == nil {
+		var matching []mux.PaneInfo
+		for _, p := range panes {
+			if p.Session == clean {
+				matching = append(matching, p)
+			}
+		}
+		victims = collectPaneVictims(ctx, matching)
+	}
 	_, stderr, err := d.run(ctx, 4*time.Second, "kill-session", "-t", "="+clean)
 	if err != nil {
 		return fmt.Errorf("tmux kill-session %s: %s", clean, strings.TrimSpace(stderr))
 	}
+	reapPaneVictims(ctx, victims, 600*time.Millisecond)
 	return nil
 }
 
