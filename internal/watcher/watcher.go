@@ -334,7 +334,7 @@ func (w *Watcher) Tick(ctx context.Context) {
 		awaiting := w.awaitingFile[t.PaneID]
 		var prevCopy *provider.StreamCursor
 		if prev != nil {
-			c := *prev
+			c := prev.Clone()
 			prevCopy = &c
 		}
 		w.mu.Unlock()
@@ -368,8 +368,8 @@ func (w *Watcher) Tick(ctx context.Context) {
 			}
 		}
 		if res.NextCursor != nil {
-			if prevCopy == nil || prevCopy.File != res.NextCursor.File || prevCopy.Offset != res.NextCursor.Offset {
-				c := *res.NextCursor
+			if !prevCopy.Equal(res.NextCursor) {
+				c := res.NextCursor.Clone()
 				w.mu.Lock()
 				w.cursors[t.PaneID] = &c
 				w.mu.Unlock()
@@ -447,7 +447,7 @@ func (w *Watcher) saveCursors() {
 	copyMap := make(map[string]*provider.StreamCursor, len(w.cursors))
 	for k, v := range w.cursors {
 		if v != nil {
-			c := *v
+			c := v.Clone()
 			copyMap[k] = &c
 		}
 	}

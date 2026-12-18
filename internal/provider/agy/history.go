@@ -317,6 +317,53 @@ func summarizeAgyToolResult(content string) (string, bool, bool) {
 	return provider.ClipLine(lines[0], 100), isErr, true
 }
 
+type agyStepEnvelope struct {
+	StepIndex *int `json:"step_index"`
+}
+
+func parseAgyStepIndex(line string) (step int, hasStep bool, validJSON bool) {
+	var env agyStepEnvelope
+	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		return 0, false, false
+	}
+	if env.StepIndex == nil {
+		return 0, false, true
+	}
+	return *env.StepIndex, true, true
+}
+
+func maxAgyStepIndex(lines []string) (int, bool) {
+	maxStep := 0
+	found := false
+	for _, line := range lines {
+		step, hasStep, valid := parseAgyStepIndex(line)
+		if valid && hasStep && (!found || step > maxStep) {
+			maxStep = step
+			found = true
+		}
+	}
+	return maxStep, found
+}
+
+func recoverAgyTailAfterRewrite(file string, prevStep int) ([]string, int64, int) {
+	tailLines, completeOffset := provider.ReadCompleteTailLines(file, 500)
+	maxStep := prevStep
+	newLines := make([]string, 0)
+	for _, line := range tailLines {
+		step, hasStep, valid := parseAgyStepIndex(line)
+		if !valid || !hasStep {
+			continue
+		}
+		if step > prevStep {
+			newLines = append(newLines, line)
+		}
+		if step > maxStep {
+			maxStep = step
+		}
+	}
+	return newLines, completeOffset, maxStep
+}
+
 func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef, cursor *provider.StreamCursor, env provider.EnvMap) (*provider.TranscriptPollResult, error) {
 	if ref.SessionID == "" && ref.TranscriptPath == "" {
 		return nil, nil
@@ -329,13 +376,101 @@ func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef,
 	if res == nil {
 		return nil, nil
 	}
-	c := res.Cursor
-	if res.Fresh || len(res.Lines) == 0 {
+	c := res.Cursor.Clone()
+
+	// Case 1: True fresh anchor (new file or nil cursor). Record tail max step_index without replaying history.
+	if res.Fresh && !res.Truncated {
+		tailLines, completeOffset := provider.ReadCompleteTailLines(file, 64)
+		if completeOffset > 0 {
+			c.Offset = completeOffset
+		}
+		if maxStep, ok := maxAgyStepIndex(tailLines); ok {
+			c.LastStepIndex = &maxStep
+		}
+		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
+	}
+
+	// Case 2: In-place shrink/rewrite (cursor.Offset > size && size > 0).
+	if res.Truncated {
+		if cursor != nil && cursor.LastStepIndex != nil {
+			newLines, completeOffset, maxStep := recoverAgyTailAfterRewrite(file, *cursor.LastStepIndex)
+			c.Offset = completeOffset
+			c.LastStepIndex = &maxStep
+			if len(newLines) == 0 {
+				return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
+			}
+			return &provider.TranscriptPollResult{
+				NextCursor: &c,
+				Entries:    ParseAgyLines(newLines, file),
+				Source:     file,
+			}, nil
+		}
+		tailLines, completeOffset := provider.ReadCompleteTailLines(file, 64)
+		if completeOffset > 0 {
+			c.Offset = completeOffset
+		}
+		if maxStep, ok := maxAgyStepIndex(tailLines); ok {
+			c.LastStepIndex = &maxStep
+		}
+		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
+	}
+
+	// Case 3: No new complete lines yet; upgrade legacy cursors missing LastStepIndex.
+	if len(res.Lines) == 0 {
+		if c.LastStepIndex == nil && c.Offset > 0 {
+			tailLines, _ := provider.ReadCompleteTailLines(file, 64)
+			if maxStep, ok := maxAgyStepIndex(tailLines); ok {
+				c.LastStepIndex = &maxStep
+			}
+		}
+		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
+	}
+
+	// Case 4: Normal incremental lines. If first line is malformed JSON while we have a step baseline,
+	// an in-place rewrite ended with size >= oldOffset and shifted byte boundaries — recover via tail scan.
+	if cursor != nil && cursor.LastStepIndex != nil {
+		if _, _, valid := parseAgyStepIndex(res.Lines[0]); !valid {
+			newLines, completeOffset, maxStep := recoverAgyTailAfterRewrite(file, *cursor.LastStepIndex)
+			c.Offset = completeOffset
+			c.LastStepIndex = &maxStep
+			if len(newLines) == 0 {
+				return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
+			}
+			return &provider.TranscriptPollResult{
+				NextCursor: &c,
+				Entries:    ParseAgyLines(newLines, file),
+				Source:     file,
+			}, nil
+		}
+	}
+
+	hasMax := c.LastStepIndex != nil
+	maxStep := 0
+	if hasMax {
+		maxStep = *c.LastStepIndex
+	}
+	filtered := make([]string, 0, len(res.Lines))
+	for _, line := range res.Lines {
+		step, hasStep, _ := parseAgyStepIndex(line)
+		if cursor != nil && cursor.LastStepIndex != nil && hasStep && step <= *cursor.LastStepIndex {
+			continue
+		}
+		filtered = append(filtered, line)
+		if hasStep && (!hasMax || step > maxStep) {
+			maxStep = step
+			hasMax = true
+		}
+	}
+	if hasMax {
+		ms := maxStep
+		c.LastStepIndex = &ms
+	}
+	if len(filtered) == 0 {
 		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
 	}
 	return &provider.TranscriptPollResult{
 		NextCursor: &c,
-		Entries:    ParseAgyLines(res.Lines, file),
+		Entries:    ParseAgyLines(filtered, file),
 		Source:     file,
 	}, nil
 }

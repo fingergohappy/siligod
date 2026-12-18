@@ -18,17 +18,53 @@ const (
 	MaxSingleLineBytes  = 32 << 20 // 32 MiB
 )
 
-// StreamCursor tracks byte offset into a specific transcript file.
+// StreamCursor tracks byte offset (and optional provider step index) into a specific transcript file.
 type StreamCursor struct {
-	File   string `json:"file"`
-	Offset int64  `json:"offset"`
+	File          string `json:"file"`
+	Offset        int64  `json:"offset"`
+	LastStepIndex *int   `json:"lastStepIndex,omitempty"`
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// Clone returns a deep copy of StreamCursor.
+func (c StreamCursor) Clone() StreamCursor {
+	return StreamCursor{
+		File:          c.File,
+		Offset:        c.Offset,
+		LastStepIndex: cloneIntPtr(c.LastStepIndex),
+	}
+}
+
+// Equal reports whether c and other represent the exact same cursor state.
+func (c *StreamCursor) Equal(other *StreamCursor) bool {
+	if c == nil || other == nil {
+		return c == other
+	}
+	if c.File != other.File || c.Offset != other.Offset {
+		return false
+	}
+	if (c.LastStepIndex == nil) != (other.LastStepIndex == nil) {
+		return false
+	}
+	if c.LastStepIndex != nil && *c.LastStepIndex != *other.LastStepIndex {
+		return false
+	}
+	return true
 }
 
 // IncrementalReadResult is returned by ReadIncremental.
 type IncrementalReadResult struct {
-	Cursor StreamCursor
-	Lines  []string
-	Fresh  bool
+	Cursor    StreamCursor
+	Lines     []string
+	Fresh     bool
+	Truncated bool
 }
 
 var (
@@ -106,6 +142,53 @@ func ReadTailLines(path string, maxLines int) []string {
 	return filtered
 }
 
+// ReadCompleteTailLines reads up to maxLines complete newline-terminated non-empty lines from the
+// tail of path (bounded by MaxTailBytes) and returns them alongside the byte offset immediately
+// after the final newline. Any partial trailing line without '\n' is excluded so callers can safely
+// anchor an incremental cursor at completeOffset without skipping or re-reading incomplete writes.
+func ReadCompleteTailLines(path string, maxLines int) ([]string, int64) {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() == 0 {
+		return nil, 0
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0
+	}
+	defer f.Close()
+
+	size := info.Size()
+	start := size - MaxTailBytes
+	if start < 0 {
+		start = 0
+	}
+	buf := make([]byte, size-start)
+	n, err := f.ReadAt(buf, start)
+	if err != nil && err != io.EOF {
+		return nil, 0
+	}
+	data := buf[:n]
+	lastNL := bytes.LastIndexByte(data, '\n')
+	if lastNL < 0 {
+		return nil, 0
+	}
+	completeOffset := start + int64(lastNL) + 1
+	lines := strings.Split(string(data[:lastNL]), "\n")
+	if start > 0 && len(lines) > 0 {
+		lines = lines[1:]
+	}
+	filtered := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if strings.TrimSpace(l) != "" {
+			filtered = append(filtered, l)
+		}
+	}
+	if maxLines > 0 && len(filtered) > maxLines {
+		filtered = filtered[len(filtered)-maxLines:]
+	}
+	return filtered, completeOffset
+}
+
 // StreamTailLines streams non-empty lines from the last maxTailBytes of path using a constant
 // 64 KiB buffer, allowing large multi-megabyte JSONL transcripts to be scanned without heap spikes.
 func StreamTailLines(path string, maxTailBytes int64, fn func(line string)) {
@@ -154,15 +237,34 @@ func ReadIncremental(file string, cursor *StreamCursor, maxChunkBytes int64) *In
 		return nil
 	}
 	size := info.Size()
-	if cursor == nil || cursor.File != file || cursor.Offset > size {
+	// Transient O_TRUNC empty state while an agent rewrites the transcript in place:
+	// preserve the existing cursor and wait for the next tick.
+	if cursor != nil && cursor.File == file && cursor.Offset > 0 && size == 0 {
+		return &IncrementalReadResult{
+			Cursor: cursor.Clone(),
+			Fresh:  false,
+		}
+	}
+	if cursor == nil || cursor.File != file {
 		return &IncrementalReadResult{
 			Cursor: StreamCursor{File: file, Offset: size},
 			Fresh:  true,
 		}
 	}
+	if cursor.Offset > size {
+		return &IncrementalReadResult{
+			Cursor: StreamCursor{
+				File:          file,
+				Offset:        size,
+				LastStepIndex: cloneIntPtr(cursor.LastStepIndex),
+			},
+			Fresh:     true,
+			Truncated: true,
+		}
+	}
 	if cursor.Offset == size {
 		return &IncrementalReadResult{
-			Cursor: *cursor,
+			Cursor: cursor.Clone(),
 			Fresh:  false,
 		}
 	}
@@ -207,7 +309,7 @@ func ReadIncremental(file string, cursor *StreamCursor, maxChunkBytes int64) *In
 	}
 	if lastNL < 0 {
 		return &IncrementalReadResult{
-			Cursor: *cursor,
+			Cursor: cursor.Clone(),
 			Fresh:  false,
 		}
 	}
@@ -221,9 +323,13 @@ func ReadIncremental(file string, cursor *StreamCursor, maxChunkBytes int64) *In
 		}
 	}
 	return &IncrementalReadResult{
-		Cursor: StreamCursor{File: file, Offset: cursor.Offset + consumed},
-		Lines:  lines,
-		Fresh:  false,
+		Cursor: StreamCursor{
+			File:          file,
+			Offset:        cursor.Offset + consumed,
+			LastStepIndex: cloneIntPtr(cursor.LastStepIndex),
+		},
+		Lines: lines,
+		Fresh: false,
 	}
 }
 

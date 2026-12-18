@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -215,6 +216,48 @@ func TestWatcherLazyCreatedTranscriptWithoutPreknownPath(t *testing.T) {
 
 		if len(received) != 1 || received[0].Text != "fresh turn one" {
 			t.Fatalf("expected rotated new file turn #1 emitted, got %+v", received)
+		}
+	})
+
+	t.Run("persists and reloads agy LastStepIndex when upgrading legacy offset-only cursor", func(t *testing.T) {
+		dir := t.TempDir()
+		cursorPath := filepath.Join(dir, "cursors.json")
+		transcript := filepath.Join(dir, "transcript.jsonl")
+		content := `{"step_index":42,"source":"MODEL","type":"PLANNER_RESPONSE","content":"existing reply"}` + "\n"
+		if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
+			t.Fatalf("write transcript: %v", err)
+		}
+		// Seed a legacy cursors.json with Offset == file size and no lastStepIndex.
+		legacy := fmt.Sprintf(`{"version":1,"cursors":{"%%55":{"file":%q,"offset":%d}}}`, transcript, len(content))
+		if err := os.WriteFile(cursorPath, []byte(legacy), 0o600); err != nil {
+			t.Fatalf("write legacy cursors: %v", err)
+		}
+
+		w1 := New(Options{
+			Registry:   builtins.DefaultRegistry(),
+			CursorPath: cursorPath,
+			Env:        provider.EnvMap{"HOME": dir},
+		})
+		w1.SetTargets([]Target{{
+			SessionID:      "sess-agy-upgrade",
+			PaneID:         "%55",
+			ProviderID:     protocol.ProviderAgy,
+			TranscriptPath: transcript,
+			Cwd:            dir,
+		}})
+		w1.Tick(ctx)
+
+		// Reload in a fresh Watcher instance and confirm LastStepIndex=42 was persisted.
+		w2 := New(Options{
+			Registry:   builtins.DefaultRegistry(),
+			CursorPath: cursorPath,
+			Env:        provider.EnvMap{"HOME": dir},
+		})
+		w2.mu.Lock()
+		got := w2.cursors["%55"]
+		w2.mu.Unlock()
+		if got == nil || got.LastStepIndex == nil || *got.LastStepIndex != 42 {
+			t.Fatalf("expected persisted LastStepIndex=42, got %+v", got)
 		}
 	})
 }
