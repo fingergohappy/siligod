@@ -53,15 +53,24 @@ func (p *Provider) BuiltinCommands() []protocol.SlashCommand {
 	return []protocol.SlashCommand{
 		{Cmd: "/compact", Description: "压缩上下文，释放窗口空间", Group: "builtin"},
 		{Cmd: "/new", Description: "开启新对话，清空当前上下文", Group: "builtin"},
+		{Cmd: "/clear", Description: "清空当前对话上下文", Group: "builtin"},
+		{Cmd: "/model", Description: "切换模型与推理强度", Group: "builtin"},
 		{Cmd: "/plan", Description: "切换到 Plan 规划模式", Group: "builtin"},
 		{Cmd: "/review", Description: "审查当前代码变更并查找问题", Group: "builtin"},
 		{Cmd: "/diff", Description: "查看当前 Git diff（含未跟踪文件）", Group: "builtin"},
 		{Cmd: "/status", Description: "查看当前会话配置与 Token 用量", Group: "builtin"},
 		{Cmd: "/permissions", Description: "调整 Codex 审批与权限模式", Group: "builtin"},
+		{Cmd: "/approvals", Description: "调整命令执行审批策略", Group: "builtin"},
 		{Cmd: "/resume", Description: "恢复历史会话", Group: "builtin"},
 		{Cmd: "/fork", Description: "从当前对话分叉新会话", Group: "builtin"},
 		{Cmd: "/ps", Description: "查看后台终端与任务状态", Group: "builtin"},
 		{Cmd: "/fast", Description: "切换 Fast 极速档位", Group: "builtin"},
+		{Cmd: "/mcp", Description: "查看与管理 MCP 服务器", Group: "builtin"},
+		{Cmd: "/skills", Description: "查看已加载的 Skills 列表", Group: "builtin"},
+		{Cmd: "/init", Description: "生成或初始化 AGENTS.md", Group: "builtin"},
+		{Cmd: "/mention", Description: "引用指定文件或目录到上下文", Group: "builtin"},
+		{Cmd: "/personality", Description: "切换回复风格与人格", Group: "builtin"},
+		{Cmd: "/help", Description: "查看全部可用斜杠命令", Group: "builtin"},
 	}
 }
 

@@ -1997,6 +1997,7 @@ func (h *Hub) discoverLiveCommands(ctx context.Context, sess protocol.AgentSessi
 	m := h.liveMux
 	cl := h.cluster
 	reg := h.registry
+	meta := h.liveMeta[sess.ID]
 	h.mu.RUnlock()
 	if reg == nil || (m == nil && cl == nil) {
 		return protocol.CommandsResponse{}, false
@@ -2007,7 +2008,7 @@ func (h *Hub) discoverLiveCommands(ctx context.Context, sess protocol.AgentSessi
 		if prov == nil {
 			return protocol.CommandsResponse{}, false
 		}
-		cmds := append(prov.BuiltinCommands(), prov.DiscoverCommands(sess.Cwd, "", nil)...)
+		cmds := append(prov.BuiltinCommands(), prov.DiscoverCommands(sess.Cwd, meta.transcriptPath, nil)...)
 		var keys []string
 		for _, sc := range prov.Shortcuts() {
 			if sc.Label != "" {

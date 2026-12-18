@@ -79,8 +79,12 @@ func (p *Provider) BuiltinCommands() []protocol.SlashCommand {
 	return []protocol.SlashCommand{
 		{Cmd: "/compact", Description: "压缩当前上下文，释放窗口空间", Group: "builtin"},
 		{Cmd: "/new", Description: "开启新会话，清空当前上下文", Group: "builtin"},
+		{Cmd: "/clear", Description: "清空当前对话上下文", Group: "builtin"},
+		{Cmd: "/model", Description: "切换模型与服务商", Group: "builtin"},
+		{Cmd: "/thinking", Description: "切换思考强度档位", Group: "builtin"},
 		{Cmd: "/resume", Description: "打开历史会话选择器", Group: "builtin"},
 		{Cmd: "/session", Description: "查看当前会话信息、Token 与费用统计", Group: "builtin"},
+		{Cmd: "/name", Description: "为当前会话设置名称", Group: "builtin"},
 		{Cmd: "/tree", Description: "浏览与切换会话分支树", Group: "builtin"},
 		{Cmd: "/fork", Description: "从历史消息分叉出新会话", Group: "builtin"},
 		{Cmd: "/clone", Description: "复制当前分支到新会话", Group: "builtin"},
@@ -88,7 +92,11 @@ func (p *Provider) BuiltinCommands() []protocol.SlashCommand {
 		{Cmd: "/settings", Description: "打开 Pi 设置菜单", Group: "builtin"},
 		{Cmd: "/scoped-models", Description: "配置 Ctrl+P 轮换模型范围", Group: "builtin"},
 		{Cmd: "/mcp", Description: "管理 MCP 服务器连接与状态", Group: "builtin"},
+		{Cmd: "/export", Description: "导出当前会话为 HTML/Markdown", Group: "builtin"},
+		{Cmd: "/copy", Description: "复制最后一条助手回复", Group: "builtin"},
+		{Cmd: "/login", Description: "登录或刷新账号认证", Group: "builtin"},
 		{Cmd: "/hotkeys", Description: "查看当前生效的快捷键列表", Group: "builtin"},
+		{Cmd: "/help", Description: "查看全部可用命令", Group: "builtin"},
 	}
 }
 

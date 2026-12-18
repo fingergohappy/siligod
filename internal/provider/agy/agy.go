@@ -71,15 +71,26 @@ func (p *Provider) Shortcuts() []provider.Shortcut {
 
 func (p *Provider) BuiltinCommands() []protocol.SlashCommand {
 	return []protocol.SlashCommand{
+		{Cmd: "/browser", Description: "启动浏览器控制、网页搜索与 Web 交互", Group: "builtin"},
 		{Cmd: "/compact", Description: "压缩上下文，释放窗口空间", Group: "builtin"},
 		{Cmd: "/new", Description: "开启新对话，清空当前上下文", Group: "builtin"},
 		{Cmd: "/plan", Description: "切换规划模式", Group: "builtin"},
+		{Cmd: "/model", Description: "切换模型与思考强度", Group: "builtin"},
+		{Cmd: "/resume", Description: "恢复历史对话", Group: "builtin"},
+		{Cmd: "/btw", Description: "发起旁白追问，不打断主线", Group: "builtin"},
 		{Cmd: "/boost", Description: "深度思考与严谨验证模式", Group: "builtin"},
 		{Cmd: "/goal", Description: "长程自主目标模式", Group: "builtin"},
 		{Cmd: "/grill-me", Description: "交互式访谈对齐方案细节", Group: "builtin"},
 		{Cmd: "/learn", Description: "总结经验并持久化规则", Group: "builtin"},
 		{Cmd: "/schedule", Description: "设置定时任务或提醒", Group: "builtin"},
 		{Cmd: "/teamwork", Description: "启动多智能体协作", Group: "builtin"},
+		{Cmd: "/swarm", Description: "启动多智能体并行协同", Group: "builtin"},
+		{Cmd: "/artifact", Description: "查看或审阅生成的 Artifact", Group: "builtin"},
+		{Cmd: "/rewind", Description: "回退对话到上一步", Group: "builtin"},
+		{Cmd: "/status", Description: "查看当前会话与配额状态", Group: "builtin"},
+		{Cmd: "/clear", Description: "清空当前屏幕输出", Group: "builtin"},
+		{Cmd: "/mcp", Description: "查看与管理 MCP 服务器", Group: "builtin"},
+		{Cmd: "/skills", Description: "查看已加载的 Skills 列表", Group: "builtin"},
 		{Cmd: "/help", Description: "查看全部可用斜杠命令", Group: "builtin"},
 	}
 }
