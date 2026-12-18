@@ -277,7 +277,7 @@ func (w *Watcher) AnchorNow(ctx context.Context, t Target) {
 		return
 	}
 	w.mu.Lock()
-	c := *res.NextCursor
+	c := res.NextCursor.Clone()
 	w.cursors[t.PaneID] = &c
 	if res.Source != "" {
 		delete(w.awaitingFile, t.PaneID)

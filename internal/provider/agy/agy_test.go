@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fingergohappy/siligod/internal/provider"
 )
@@ -247,4 +248,269 @@ func TestAgyPollTranscriptInPlaceRewriteAndTruncateRecovery(t *testing.T) {
 	if res4.NextCursor.LastStepIndex == nil || *res4.NextCursor.LastStepIndex != 105 || res4.NextCursor.Offset != int64(len(shifted)) {
 		t.Fatalf("unexpected cursor after shifted rewrite: %+v", res4.NextCursor)
 	}
+}
+
+func TestAgyPollTranscriptPendingRunningStepsAndRewrites(t *testing.T) {
+	ctx := context.Background()
+	p := New()
+
+	t.Run("RUNNING PLANNER_RESPONSE rewritten in-place to DONE (grow and shrink)", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "transcript.jsonl")
+		ref := provider.TranscriptRef{TranscriptPath: file}
+
+		step200 := `{"step_index":200,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>` + strings.Repeat("a", 500) + `</USER_REQUEST>"}` + "\n"
+		if err := os.WriteFile(file, []byte(step200), 0o600); err != nil {
+			t.Fatalf("write step200: %v", err)
+		}
+		res0, err := p.PollTranscript(ctx, ref, nil, nil)
+		if err != nil || res0 == nil || res0.NextCursor == nil || res0.NextCursor.LastStepIndex == nil || *res0.NextCursor.LastStepIndex != 200 {
+			t.Fatalf("anchor failed: res=%+v err=%v", res0, err)
+		}
+
+		// Append RUNNING PLANNER_RESPONSE with thinking only -> must NOT emit or advance cursor!
+		step201Running := `{"step_index":201,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","thinking":"draft thinking...","content":""}` + "\n"
+		if err := os.WriteFile(file, []byte(step200+step201Running), 0o600); err != nil {
+			t.Fatalf("write running: %v", err)
+		}
+		resRun, err := p.PollTranscript(ctx, ref, res0.NextCursor, nil)
+		if err != nil || resRun == nil || resRun.NextCursor == nil {
+			t.Fatalf("poll running: res=%+v err=%v", resRun, err)
+		}
+		if len(resRun.Entries) != 0 {
+			t.Fatalf("expected 0 entries while RUNNING, got %+v", resRun.Entries)
+		}
+		if resRun.NextCursor.LastStepIndex == nil || *resRun.NextCursor.LastStepIndex != 200 || resRun.NextCursor.Offset != int64(len(step200)) {
+			t.Fatalf("expected cursor held at step 200 offset %d while RUNNING, got %+v", len(step200), resRun.NextCursor)
+		}
+
+		// Subcase A: in-place rewrite to DONE where file grows -> emits thinking + final assistant reply!
+		step201Done := `{"step_index":201,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"final thinking","content":"full final reply"}` + "\n"
+		if err := os.WriteFile(file, []byte(step200+step201Done), 0o600); err != nil {
+			t.Fatalf("write done grow: %v", err)
+		}
+		resDone, err := p.PollTranscript(ctx, ref, resRun.NextCursor, nil)
+		if err != nil || resDone == nil || resDone.NextCursor == nil {
+			t.Fatalf("poll done grow: res=%+v err=%v", resDone, err)
+		}
+		if len(resDone.Entries) != 2 || resDone.Entries[0].Role != "thinking" || resDone.Entries[1].Role != "assistant" || resDone.Entries[1].Text != "full final reply" {
+			t.Fatalf("expected thinking + assistant 'full final reply', got %+v", resDone.Entries)
+		}
+		if resDone.NextCursor.LastStepIndex == nil || *resDone.NextCursor.LastStepIndex != 201 {
+			t.Fatalf("expected LastStepIndex=201, got %+v", resDone.NextCursor)
+		}
+
+		// Subcase B: RUNNING -> in-place shrink rewrite (newSize < oldOffset) to DONE -> emits reply cleanly!
+		step202Running := `{"step_index":202,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":""}` + "\n"
+		if err := os.WriteFile(file, []byte(step200+step201Done+step202Running), 0o600); err != nil {
+			t.Fatalf("write 202 running: %v", err)
+		}
+		resRun2, _ := p.PollTranscript(ctx, ref, resDone.NextCursor, nil)
+		if len(resRun2.Entries) != 0 || *resRun2.NextCursor.LastStepIndex != 201 {
+			t.Fatalf("expected held at 201 for 202 RUNNING, got entries=%+v cur=%+v", resRun2.Entries, resRun2.NextCursor)
+		}
+		step200Short := `{"step_index":200,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>s</USER_REQUEST>"}` + "\n"
+		step202Done := `{"step_index":202,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"shrunk final reply"}` + "\n"
+		shrunk := step200Short + step201Done + step202Done
+		if int64(len(shrunk)) >= resRun2.NextCursor.Offset {
+			t.Fatalf("setup error: shrunk len %d must be < old offset %d", len(shrunk), resRun2.NextCursor.Offset)
+		}
+		if err := os.WriteFile(file, []byte(shrunk), 0o600); err != nil {
+			t.Fatalf("write shrunk done: %v", err)
+		}
+		resDone2, _ := p.PollTranscript(ctx, ref, resRun2.NextCursor, nil)
+		if len(resDone2.Entries) != 1 || resDone2.Entries[0].Role != "assistant" || resDone2.Entries[0].Text != "shrunk final reply" {
+			t.Fatalf("expected ONLY 'shrunk final reply', got %+v", resDone2.Entries)
+		}
+		if *resDone2.NextCursor.LastStepIndex != 202 || resDone2.NextCursor.Offset != int64(len(shrunk)) {
+			t.Fatalf("unexpected cursor after shrunk done: %+v", resDone2.NextCursor)
+		}
+	})
+
+	t.Run("same-size in-place rewrite detected via mtime", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "transcript.jsonl")
+		ref := provider.TranscriptRef{TranscriptPath: file}
+
+		line1 := `{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>hello world</USER_REQUEST>"}` + "\n"
+		line2 := `{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"initial-aaaa"}` + "\n"
+		if err := os.WriteFile(file, []byte(line1+line2), 0o600); err != nil {
+			t.Fatalf("write initial: %v", err)
+		}
+		t0 := time.Now().Add(-5 * time.Second)
+		_ = os.Chtimes(file, t0, t0)
+
+		res0, _ := p.PollTranscript(ctx, ref, nil, nil)
+		if res0 == nil || *res0.NextCursor.LastStepIndex != 11 {
+			t.Fatalf("anchor failed: %+v", res0)
+		}
+
+		// Rewrite same exact byte length where line1 shrinks and step 12 is added so total size == oldOffset.
+		line1Short := `{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>hi</USER_REQUEST>"}` + "\n"
+		line2Short := `{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"i"}` + "\n"
+		// Pad step 12 content so total bytes == len(line1+line2).
+		prefix := line1Short + line2Short
+		base12 := `{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ok-"}` + "\n"
+		padLen := len(line1+line2) - len(prefix) - len(base12)
+		if padLen < 0 {
+			// Make initial line1 longer if needed; here len(line1+line2) is ~235 and prefix+base12 is ~290, so adjust.
+			line1 = `{"step_index":10,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>` + strings.Repeat("w", 200) + `</USER_REQUEST>"}` + "\n"
+			if err := os.WriteFile(file, []byte(line1+line2), 0o600); err != nil {
+				t.Fatalf("rewrite longer initial: %v", err)
+			}
+			_ = os.Chtimes(file, t0, t0)
+			res0, _ = p.PollTranscript(ctx, ref, nil, nil)
+			padLen = len(line1+line2) - len(prefix) - len(base12)
+		}
+		line12 := `{"step_index":12,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ok-` + strings.Repeat("p", padLen) + `"}` + "\n"
+		sameSize := prefix + line12
+		if int64(len(sameSize)) != res0.NextCursor.Offset {
+			t.Fatalf("setup error: len %d != offset %d", len(sameSize), res0.NextCursor.Offset)
+		}
+		if err := os.WriteFile(file, []byte(sameSize), 0o600); err != nil {
+			t.Fatalf("write sameSize: %v", err)
+		}
+		t1 := t0.Add(2 * time.Second)
+		_ = os.Chtimes(file, t1, t1)
+
+		res1, _ := p.PollTranscript(ctx, ref, res0.NextCursor, nil)
+		if len(res1.Entries) != 1 || res1.Entries[0].Role != "assistant" || !strings.HasPrefix(res1.Entries[0].Text, "ok-") {
+			t.Fatalf("expected step 12 emitted on same-size mtime change, got %+v", res1.Entries)
+		}
+		if *res1.NextCursor.LastStepIndex != 12 {
+			t.Fatalf("expected LastStepIndex=12, got %+v", res1.NextCursor)
+		}
+	})
+
+	t.Run("multi-step mini:%2 chain replay (3240..3245) drops zero replies", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "transcript.jsonl")
+		ref := provider.TranscriptRef{TranscriptPath: file}
+
+		s3239 := `{"step_index":3239,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"prev turn"}` + "\n"
+		_ = os.WriteFile(file, []byte(s3239), 0o600)
+		cur := func() *provider.StreamCursor {
+			r, _ := p.PollTranscript(ctx, ref, nil, nil)
+			return r.NextCursor
+		}()
+
+		// Tick 1: 3240 USER_INPUT DONE + 3241 PLANNER_RESPONSE RUNNING (empty)
+		s3240 := `{"step_index":3240,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>q1</USER_REQUEST>"}` + "\n"
+		s3241Run := `{"step_index":3241,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":""}` + "\n"
+		_ = os.WriteFile(file, []byte(s3239+s3240+s3241Run), 0o600)
+		r1, _ := p.PollTranscript(ctx, ref, cur, nil)
+		if len(r1.Entries) != 1 || r1.Entries[0].Role != "user" || *r1.NextCursor.LastStepIndex != 3240 {
+			t.Fatalf("tick1 expected user q1 & step=3240, got entries=%+v cur=%+v", r1.Entries, r1.NextCursor)
+		}
+		cur = r1.NextCursor
+
+		// Tick 2: 3241 DONE (tool_calls=1) + 3242 GENERIC RUNNING (empty)
+		s3241Done := `{"step_index":3241,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"checking","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}` + "\n"
+		s3242Run := `{"step_index":3242,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":""}` + "\n"
+		_ = os.WriteFile(file, []byte(s3239+s3240+s3241Done+s3242Run), 0o600)
+		r2, _ := p.PollTranscript(ctx, ref, cur, nil)
+		if len(r2.Entries) != 2 || r2.Entries[0].Role != "thinking" || r2.Entries[1].Role != "tool" || *r2.NextCursor.LastStepIndex != 3241 {
+			t.Fatalf("tick2 expected thinking+tool & step=3241, got entries=%+v cur=%+v", r2.Entries, r2.NextCursor)
+		}
+		cur = r2.NextCursor
+
+		// Tick 3: 3242 DONE + 3243 PLANNER_RESPONSE RUNNING (thinking only)
+		s3242Done := `{"step_index":3242,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Command exited with code 0\nCommand output:\nok"}` + "\n"
+		s3243Run := `{"step_index":3243,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","thinking":"forming answer","content":""}` + "\n"
+		_ = os.WriteFile(file, []byte(s3239+s3240+s3241Done+s3242Done+s3243Run), 0o600)
+		r3, _ := p.PollTranscript(ctx, ref, cur, nil)
+		if len(r3.Entries) != 1 || r3.Entries[0].Role != "tool_result" || *r3.NextCursor.LastStepIndex != 3242 {
+			t.Fatalf("tick3 expected tool_result & step=3242, got entries=%+v cur=%+v", r3.Entries, r3.NextCursor)
+		}
+		cur = r3.NextCursor
+
+		// Tick 4: 3243 rewritten to DONE with final reply
+		s3243Done := `{"step_index":3243,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"forming answer","content":"answer 3243"}` + "\n"
+		_ = os.WriteFile(file, []byte(s3239+s3240+s3241Done+s3242Done+s3243Done), 0o600)
+		r4, _ := p.PollTranscript(ctx, ref, cur, nil)
+		if len(r4.Entries) != 2 || r4.Entries[1].Role != "assistant" || r4.Entries[1].Text != "answer 3243" || *r4.NextCursor.LastStepIndex != 3243 {
+			t.Fatalf("tick4 expected assistant 'answer 3243' & step=3243, got entries=%+v cur=%+v", r4.Entries, r4.NextCursor)
+		}
+		cur = r4.NextCursor
+
+		// Tick 5: 3244 USER_INPUT + 3245 PLANNER_RESPONSE DONE
+		s3244 := `{"step_index":3244,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>q2</USER_REQUEST>"}` + "\n"
+		s3245 := `{"step_index":3245,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"answer 3245"}` + "\n"
+		_ = os.WriteFile(file, []byte(s3239+s3240+s3241Done+s3242Done+s3243Done+s3244+s3245), 0o600)
+		r5, _ := p.PollTranscript(ctx, ref, cur, nil)
+		if len(r5.Entries) != 2 || r5.Entries[0].Role != "user" || r5.Entries[1].Role != "assistant" || r5.Entries[1].Text != "answer 3245" || *r5.NextCursor.LastStepIndex != 3245 {
+			t.Fatalf("tick5 expected user q2 + assistant 'answer 3245', got entries=%+v cur=%+v", r5.Entries, r5.NextCursor)
+		}
+	})
+
+	t.Run("background task GENERIC RUNNING does not block subsequent DONE reply", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "transcript.jsonl")
+		ref := provider.TranscriptRef{TranscriptPath: file}
+
+		s1 := `{"step_index":3372,"source":"MODEL","type":"GENERIC","status":"DONE","content":"OK"}` + "\n"
+		_ = os.WriteFile(file, []byte(s1), 0o600)
+		r0, _ := p.PollTranscript(ctx, ref, nil, nil)
+
+		sBg := `{"step_index":3373,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":"Created At: 2026-12-18\nTool is running as a background task with task id: t-3373"}` + "\n"
+		sReply := `{"step_index":3374,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"background build started"}` + "\n"
+		_ = os.WriteFile(file, []byte(s1+sBg+sReply), 0o600)
+
+		r1, _ := p.PollTranscript(ctx, ref, r0.NextCursor, nil)
+		if len(r1.Entries) != 2 || r1.Entries[0].Role != "tool_result" || r1.Entries[1].Role != "assistant" || r1.Entries[1].Text != "background build started" {
+			t.Fatalf("expected background task + assistant reply both emitted, got %+v", r1.Entries)
+		}
+		if *r1.NextCursor.LastStepIndex != 3374 {
+			t.Fatalf("expected LastStepIndex=3374, got %+v", r1.NextCursor)
+		}
+	})
+
+	t.Run("exact-line-boundary skip gap recovers skipped step", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "transcript.jsonl")
+		ref := provider.TranscriptRef{TranscriptPath: file}
+
+		s301 := `{"step_index":301,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"step 301 reply"}` + "\n"
+		s302 := `{"step_index":302,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"step 302 reply"}` + "\n"
+		// Make initial s300 longer by EXACTLY len(s301) so after shrinking s300 and adding s301+s302,
+		// oldOffset lands on the EXACT first byte of s302 (valid JSON, skipping s301!).
+		s300Short := `{"step_index":300,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>x</USER_REQUEST>"}` + "\n"
+		s300Long := `{"step_index":300,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>x` + strings.Repeat("y", len(s301)) + `</USER_REQUEST>"}` + "\n"
+		_ = os.WriteFile(file, []byte(s300Long), 0o600)
+		r0, _ := p.PollTranscript(ctx, ref, nil, nil)
+		if r0.NextCursor.Offset != int64(len(s300Short)+len(s301)) {
+			t.Fatalf("setup mismatch: offset=%d want=%d", r0.NextCursor.Offset, len(s300Short)+len(s301))
+		}
+
+		_ = os.WriteFile(file, []byte(s300Short+s301+s302), 0o600)
+		r1, _ := p.PollTranscript(ctx, ref, r0.NextCursor, nil)
+		if len(r1.Entries) != 2 || r1.Entries[0].Text != "step 301 reply" || r1.Entries[1].Text != "step 302 reply" {
+			t.Fatalf("expected BOTH step 301 and 302 recovered on gap, got %+v", r1.Entries)
+		}
+		if *r1.NextCursor.LastStepIndex != 302 {
+			t.Fatalf("expected LastStepIndex=302, got %+v", r1.NextCursor)
+		}
+	})
+
+	t.Run("fresh anchor stops before trailing RUNNING step", func(t *testing.T) {
+		dir := t.TempDir()
+		file := filepath.Join(dir, "transcript.jsonl")
+		ref := provider.TranscriptRef{TranscriptPath: file}
+
+		s1 := `{"step_index":50,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>hi</USER_REQUEST>"}` + "\n"
+		s2Run := `{"step_index":51,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":""}` + "\n"
+		_ = os.WriteFile(file, []byte(s1+s2Run), 0o600)
+
+		r0, _ := p.PollTranscript(ctx, ref, nil, nil)
+		if len(r0.Entries) != 0 || *r0.NextCursor.LastStepIndex != 50 || r0.NextCursor.Offset != int64(len(s1)) {
+			t.Fatalf("expected fresh anchor to stop before RUNNING step 51, got entries=%+v cur=%+v", r0.Entries, r0.NextCursor)
+		}
+
+		s2Done := `{"step_index":51,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"finished after anchor"}` + "\n"
+		_ = os.WriteFile(file, []byte(s1+s2Done), 0o600)
+		r1, _ := p.PollTranscript(ctx, ref, r0.NextCursor, nil)
+		if len(r1.Entries) != 1 || r1.Entries[0].Text != "finished after anchor" || *r1.NextCursor.LastStepIndex != 51 {
+			t.Fatalf("expected step 51 delivered once DONE after anchor, got entries=%+v cur=%+v", r1.Entries, r1.NextCursor)
+		}
+	})
 }

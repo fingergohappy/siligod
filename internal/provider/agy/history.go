@@ -134,6 +134,7 @@ type agyRecord struct {
 	StepIndex       *int          `json:"step_index"`
 	Source          string        `json:"source"`
 	Type            string        `json:"type"`
+	Status          string        `json:"status"`
 	CreatedAt       string        `json:"created_at"`
 	Thinking        string        `json:"thinking"`
 	Content         string        `json:"content"`
@@ -317,51 +318,129 @@ func summarizeAgyToolResult(content string) (string, bool, bool) {
 	return provider.ClipLine(lines[0], 100), isErr, true
 }
 
-type agyStepEnvelope struct {
-	StepIndex *int `json:"step_index"`
+type agyLineMeta struct {
+	StepIndex       *int            `json:"step_index"`
+	Type            string          `json:"type"`
+	Status          string          `json:"status"`
+	Content         string          `json:"content"`
+	ToolCalls       json.RawMessage `json:"tool_calls"`
+	TruncatedFields []string        `json:"truncated_fields"`
 }
 
-func parseAgyStepIndex(line string) (step int, hasStep bool, validJSON bool) {
-	var env agyStepEnvelope
-	if err := json.Unmarshal([]byte(line), &env); err != nil {
-		return 0, false, false
+func parseAgyLineMeta(line string) (agyLineMeta, bool) {
+	var meta agyLineMeta
+	if err := json.Unmarshal([]byte(line), &meta); err != nil {
+		return agyLineMeta{}, false
 	}
-	if env.StepIndex == nil {
-		return 0, false, true
-	}
-	return *env.StepIndex, true, true
+	return meta, true
 }
 
-func maxAgyStepIndex(lines []string) (int, bool) {
-	maxStep := 0
-	found := false
-	for _, line := range lines {
-		step, hasStep, valid := parseAgyStepIndex(line)
-		if valid && hasStep && (!found || step > maxStep) {
-			maxStep = step
-			found = true
+func hasNonEmptyToolCalls(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null" && trimmed != "[]"
+}
+
+func isTerminalAgyStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "", "DONE", "ERROR", "CANCELED", "CANCELLED", "INVALID":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAgyLinePending reports whether an agy transcript line represents an in-flight / mutable step
+// that has not yet reached its final content (e.g. a RUNNING PLANNER_RESPONSE or foreground tool)
+// and therefore must NOT advance LastStepIndex or Offset past it.
+func isAgyLinePending(meta agyLineMeta, hasLaterStep bool) bool {
+	switch meta.Type {
+	case "PLANNER_RESPONSE":
+		if !isTerminalAgyStatus(meta.Status) {
+			return true
 		}
+		upper := strings.ToUpper(strings.TrimSpace(meta.Status))
+		if (upper == "" || upper == "DONE") &&
+			strings.TrimSpace(meta.Content) == "" &&
+			!hasNonEmptyToolCalls(meta.ToolCalls) &&
+			len(meta.TruncatedFields) == 0 &&
+			!hasLaterStep {
+			return true
+		}
+		return false
+
+	case "GENERIC":
+		if !isTerminalAgyStatus(meta.Status) {
+			if hasLaterStep {
+				return false
+			}
+			if strings.Contains(strings.ToLower(meta.Content), "running as a background task") {
+				return false
+			}
+			return true
+		}
+		return false
+
+	default:
+		return !isTerminalAgyStatus(meta.Status) && !hasLaterStep
 	}
-	return maxStep, found
 }
 
-func recoverAgyTailAfterRewrite(file string, prevStep int) ([]string, int64, int) {
-	tailLines, completeOffset := provider.ReadCompleteTailLines(file, 500)
-	maxStep := prevStep
-	newLines := make([]string, 0)
-	for _, line := range tailLines {
-		step, hasStep, valid := parseAgyStepIndex(line)
-		if !valid || !hasStep {
+// scanAgyTailForAnchor finds the byte offset and max step_index of the last completed step in the
+// tail of file, stopping right before any trailing in-flight step so it will be delivered once DONE.
+func scanAgyTailForAnchor(file string) (offset int64, lastStep *int, modTimeNs int64) {
+	lines, endOffsets, baseOffset, mtimeNs := provider.ReadCompleteTailLinesWithOffsets(file, 64)
+	if len(lines) == 0 {
+		return 0, nil, mtimeNs
+	}
+	offset = baseOffset
+	hasMax := false
+	maxStep := 0
+	for i, line := range lines {
+		meta, valid := parseAgyLineMeta(line)
+		if !valid {
 			continue
 		}
-		if step > prevStep {
-			newLines = append(newLines, line)
+		if isAgyLinePending(meta, i+1 < len(lines)) {
+			break
 		}
-		if step > maxStep {
-			maxStep = step
+		offset = endOffsets[i]
+		if meta.StepIndex != nil && (!hasMax || *meta.StepIndex > maxStep) {
+			maxStep = *meta.StepIndex
+			hasMax = true
 		}
 	}
-	return newLines, completeOffset, maxStep
+	if hasMax {
+		ms := maxStep
+		lastStep = &ms
+	}
+	return offset, lastStep, mtimeNs
+}
+
+func recoverAgyTailAfterRewrite(file string, prevStep int) (newLines []string, nextOffset int64, nextMaxStep int, modTimeNs int64) {
+	lines, endOffsets, baseOffset, mtimeNs := provider.ReadCompleteTailLinesWithOffsets(file, 500)
+	nextOffset = baseOffset
+	nextMaxStep = prevStep
+	newLines = make([]string, 0)
+	for i, line := range lines {
+		meta, valid := parseAgyLineMeta(line)
+		if !valid || meta.StepIndex == nil {
+			continue
+		}
+		step := *meta.StepIndex
+		if step <= prevStep {
+			nextOffset = endOffsets[i]
+			continue
+		}
+		if isAgyLinePending(meta, i+1 < len(lines)) {
+			break
+		}
+		newLines = append(newLines, line)
+		nextOffset = endOffsets[i]
+		if step > nextMaxStep {
+			nextMaxStep = step
+		}
+	}
+	return newLines, nextOffset, nextMaxStep, mtimeNs
 }
 
 func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef, cursor *provider.StreamCursor, env provider.EnvMap) (*provider.TranscriptPollResult, error) {
@@ -378,24 +457,30 @@ func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef,
 	}
 	c := res.Cursor.Clone()
 
-	// Case 1: True fresh anchor (new file or nil cursor). Record tail max step_index without replaying history.
+	// Case 1: True fresh anchor (new file or nil cursor). Record tail max completed step_index
+	// and stop before any trailing RUNNING step without replaying history.
 	if res.Fresh && !res.Truncated {
-		tailLines, completeOffset := provider.ReadCompleteTailLines(file, 64)
-		if completeOffset > 0 {
-			c.Offset = completeOffset
+		off, lastStep, mtimeNs := scanAgyTailForAnchor(file)
+		if off > 0 || lastStep != nil {
+			c.Offset = off
 		}
-		if maxStep, ok := maxAgyStepIndex(tailLines); ok {
-			c.LastStepIndex = &maxStep
+		c.LastStepIndex = lastStep
+		if mtimeNs != 0 {
+			c.ModTimeUnixNano = mtimeNs
 		}
 		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
 	}
 
-	// Case 2: In-place shrink/rewrite (cursor.Offset > size && size > 0).
-	if res.Truncated {
+	// Case 2: In-place shrink/rewrite (cursor.Offset > size && size > 0) OR same-size in-place rewrite (mtime changed).
+	if res.Truncated || res.ModifiedInPlace {
 		if cursor != nil && cursor.LastStepIndex != nil {
-			newLines, completeOffset, maxStep := recoverAgyTailAfterRewrite(file, *cursor.LastStepIndex)
-			c.Offset = completeOffset
-			c.LastStepIndex = &maxStep
+			newLines, nextOffset, maxStep, mtimeNs := recoverAgyTailAfterRewrite(file, *cursor.LastStepIndex)
+			c.Offset = nextOffset
+			ms := maxStep
+			c.LastStepIndex = &ms
+			if mtimeNs != 0 {
+				c.ModTimeUnixNano = mtimeNs
+			}
 			if len(newLines) == 0 {
 				return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
 			}
@@ -405,12 +490,13 @@ func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef,
 				Source:     file,
 			}, nil
 		}
-		tailLines, completeOffset := provider.ReadCompleteTailLines(file, 64)
-		if completeOffset > 0 {
-			c.Offset = completeOffset
+		off, lastStep, mtimeNs := scanAgyTailForAnchor(file)
+		if off > 0 || lastStep != nil {
+			c.Offset = off
 		}
-		if maxStep, ok := maxAgyStepIndex(tailLines); ok {
-			c.LastStepIndex = &maxStep
+		c.LastStepIndex = lastStep
+		if mtimeNs != 0 {
+			c.ModTimeUnixNano = mtimeNs
 		}
 		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
 	}
@@ -418,21 +504,28 @@ func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef,
 	// Case 3: No new complete lines yet; upgrade legacy cursors missing LastStepIndex.
 	if len(res.Lines) == 0 {
 		if c.LastStepIndex == nil && c.Offset > 0 {
-			tailLines, _ := provider.ReadCompleteTailLines(file, 64)
-			if maxStep, ok := maxAgyStepIndex(tailLines); ok {
-				c.LastStepIndex = &maxStep
+			_, lastStep, mtimeNs := scanAgyTailForAnchor(file)
+			c.LastStepIndex = lastStep
+			if mtimeNs != 0 {
+				c.ModTimeUnixNano = mtimeNs
 			}
 		}
 		return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
 	}
 
-	// Case 4: Normal incremental lines. If first line is malformed JSON while we have a step baseline,
-	// an in-place rewrite ended with size >= oldOffset and shifted byte boundaries — recover via tail scan.
+	// Case 4: Normal incremental lines. If the first line is malformed JSON (mid-line byte shift)
+	// or jumps past prevStep+1 (exact-line-boundary skip over an intervening rewritten/inserted step),
+	// recover cleanly via tail scan.
 	if cursor != nil && cursor.LastStepIndex != nil {
-		if _, _, valid := parseAgyStepIndex(res.Lines[0]); !valid {
-			newLines, completeOffset, maxStep := recoverAgyTailAfterRewrite(file, *cursor.LastStepIndex)
-			c.Offset = completeOffset
-			c.LastStepIndex = &maxStep
+		firstMeta, firstValid := parseAgyLineMeta(res.Lines[0])
+		if !firstValid || (firstMeta.StepIndex != nil && *firstMeta.StepIndex > *cursor.LastStepIndex+1) {
+			newLines, nextOffset, maxStep, mtimeNs := recoverAgyTailAfterRewrite(file, *cursor.LastStepIndex)
+			c.Offset = nextOffset
+			ms := maxStep
+			c.LastStepIndex = &ms
+			if mtimeNs != 0 {
+				c.ModTimeUnixNano = mtimeNs
+			}
 			if len(newLines) == 0 {
 				return &provider.TranscriptPollResult{NextCursor: &c, Source: file}, nil
 			}
@@ -444,23 +537,43 @@ func (p *Provider) PollTranscript(_ context.Context, ref provider.TranscriptRef,
 		}
 	}
 
+	nextOffset := int64(0)
+	if cursor != nil {
+		nextOffset = cursor.Offset
+	}
 	hasMax := c.LastStepIndex != nil
 	maxStep := 0
 	if hasMax {
 		maxStep = *c.LastStepIndex
 	}
 	filtered := make([]string, 0, len(res.Lines))
-	for _, line := range res.Lines {
-		step, hasStep, _ := parseAgyStepIndex(line)
-		if cursor != nil && cursor.LastStepIndex != nil && hasStep && step <= *cursor.LastStepIndex {
+	for i, line := range res.Lines {
+		meta, valid := parseAgyLineMeta(line)
+		if !valid {
+			if i < len(res.LineEndOffsets) {
+				nextOffset = res.LineEndOffsets[i]
+			}
 			continue
 		}
+		if cursor != nil && cursor.LastStepIndex != nil && meta.StepIndex != nil && *meta.StepIndex <= *cursor.LastStepIndex {
+			if i < len(res.LineEndOffsets) {
+				nextOffset = res.LineEndOffsets[i]
+			}
+			continue
+		}
+		if isAgyLinePending(meta, i+1 < len(res.Lines)) {
+			break
+		}
 		filtered = append(filtered, line)
-		if hasStep && (!hasMax || step > maxStep) {
-			maxStep = step
+		if i < len(res.LineEndOffsets) {
+			nextOffset = res.LineEndOffsets[i]
+		}
+		if meta.StepIndex != nil && (!hasMax || *meta.StepIndex > maxStep) {
+			maxStep = *meta.StepIndex
 			hasMax = true
 		}
 	}
+	c.Offset = nextOffset
 	if hasMax {
 		ms := maxStep
 		c.LastStepIndex = &ms
