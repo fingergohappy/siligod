@@ -91,6 +91,7 @@ type BarePane struct {
 	PaneCoord string `json:"paneCoord"`
 	Proc      string `json:"proc"`
 	Cwd       string `json:"cwd"`
+	CanLaunch bool   `json:"canLaunch"`
 }
 
 // QueuedPrompt is a prompt waiting in a session's outbound queue.
@@ -594,6 +595,7 @@ type TmuxPaneView struct {
 	Cwd              string `json:"cwd"`
 	PaneCoord        string `json:"paneCoord"`
 	TrackedSessionID string `json:"trackedSessionId,omitempty"`
+	CanLaunch        bool   `json:"canLaunch"`
 }
 
 type TmuxPanesResponse struct {

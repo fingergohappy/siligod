@@ -221,6 +221,7 @@ func (h *Hub) SeedDemoData(ctx context.Context) error {
 			PaneCoord: "ops:0.2 (%21)",
 			Proc:      "zsh",
 			Cwd:       "~/deploy/sing-box",
+			CanLaunch: true,
 		},
 		"mbp:%9": {
 			ID:        "mbp:%9",
@@ -229,6 +230,7 @@ func (h *Hub) SeedDemoData(ctx context.Context) error {
 			PaneCoord: "ios:1.0 (%9)",
 			Proc:      "xcodebuild",
 			Cwd:       "~/code/mycode/ios/SiliGo",
+			CanLaunch: false,
 		},
 	}
 	h.screens["sess-agy"] = strings.Join([]string{

@@ -214,6 +214,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 					PaneCoord: fmt.Sprintf("%s:%d.%d (%s)", p.Session, p.Window, p.Index, p.ID),
 					Proc:      p.ForegroundCmd,
 					Cwd:       p.Cwd,
+					CanLaunch: true,
 				}
 			}
 			continue
@@ -567,6 +568,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			PaneCoord: fmt.Sprintf("%s:%d.%d (%s)", p.Session, p.Window, p.Index, p.ID),
 			Proc:      p.ForegroundCmd,
 			Cwd:       p.Cwd,
+			CanLaunch: true,
 		}
 	}
 	h.mu.Unlock()
@@ -2086,6 +2088,7 @@ func (h *Hub) ListTmuxPanes(ctx context.Context, machineID string) (protocol.Tmu
 	h.mu.RUnlock()
 
 	var rawPanes []mux.PaneInfo
+	var snap *proc.Snapshot
 	if h.isLocalMachine(machineID) {
 		machineID = h.machineID
 		if m != nil {
@@ -2093,6 +2096,9 @@ func (h *Hub) ListTmuxPanes(ctx context.Context, machineID string) (protocol.Tmu
 			rawPanes, err = m.ListPanes(ctx)
 			if err != nil {
 				return protocol.TmuxPanesResponse{}, err
+			}
+			if len(rawPanes) > 0 {
+				snap, _ = proc.SnapshotProcesses(ctx)
 			}
 		}
 	} else {
@@ -2114,7 +2120,11 @@ func (h *Hub) ListTmuxPanes(ctx context.Context, machineID string) (protocol.Tmu
 
 	views := make([]protocol.TmuxPaneView, 0, len(rawPanes))
 	for _, p := range rawPanes {
-		views = append(views, paneInfoToView(machineID, p, trackedByPane[p.ID]))
+		var tree []proc.ProcNode
+		if snap != nil && p.Pid > 0 {
+			tree = snap.Subtree(p.Pid, 80)
+		}
+		views = append(views, paneInfoToView(machineID, p, trackedByPane[p.ID], tree))
 	}
 	return protocol.TmuxPanesResponse{MachineID: machineID, Panes: views}, nil
 }
@@ -2135,19 +2145,19 @@ func (h *Hub) CreateTmuxSession(ctx context.Context, machineID string, req proto
 			if err != nil {
 				return protocol.TmuxPaneActionResponse{}, err
 			}
-			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, ""), ScreenTail: screen}, nil
+			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "", nil), ScreenTail: screen}, nil
 		}
 		if m != nil {
 			p, err := m.CreatePane(ctx, mux.CreatePaneOpts{Session: req.Name, WindowName: req.WindowName, Cwd: req.Cwd, Command: req.Command})
 			if err != nil {
 				return protocol.TmuxPaneActionResponse{}, err
 			}
-			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "")}, nil
+			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "", nil)}, nil
 		}
 		// Demo fallback.
 		pid := fmt.Sprintf("%%%d", h.nextEntitySeq.Add(1)+50)
 		return protocol.TmuxPaneActionResponse{
-			Pane: paneInfoToView(machineID, mux.PaneInfo{ID: pid, Session: req.Name, WindowName: req.WindowName, Cwd: req.Cwd, ForegroundCmd: "zsh"}, ""),
+			Pane: paneInfoToView(machineID, mux.PaneInfo{ID: pid, Session: req.Name, WindowName: req.WindowName, Cwd: req.Cwd, ForegroundCmd: "zsh"}, "", nil),
 		}, nil
 	}
 
@@ -2164,7 +2174,7 @@ func (h *Hub) CreateTmuxSession(ctx context.Context, machineID string, req proto
 	}, &res); err != nil {
 		return protocol.TmuxPaneActionResponse{}, err
 	}
-	return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, res.Pane, ""), ScreenTail: res.ScreenTail}, nil
+	return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, res.Pane, "", nil), ScreenTail: res.ScreenTail}, nil
 }
 
 func (h *Hub) CreateTmuxWindow(ctx context.Context, machineID string, req protocol.CreateTmuxWindowRequest) (protocol.TmuxPaneActionResponse, error) {
@@ -2183,18 +2193,18 @@ func (h *Hub) CreateTmuxWindow(ctx context.Context, machineID string, req protoc
 			if err != nil {
 				return protocol.TmuxPaneActionResponse{}, err
 			}
-			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, ""), ScreenTail: screen}, nil
+			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "", nil), ScreenTail: screen}, nil
 		}
 		if m != nil {
 			p, err := m.CreatePane(ctx, mux.CreatePaneOpts{Session: req.Session, WindowName: req.WindowName, Cwd: req.Cwd, Command: req.Command})
 			if err != nil {
 				return protocol.TmuxPaneActionResponse{}, err
 			}
-			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "")}, nil
+			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "", nil)}, nil
 		}
 		pid := fmt.Sprintf("%%%d", h.nextEntitySeq.Add(1)+60)
 		return protocol.TmuxPaneActionResponse{
-			Pane: paneInfoToView(machineID, mux.PaneInfo{ID: pid, Session: req.Session, WindowName: req.WindowName, Cwd: req.Cwd, ForegroundCmd: "zsh"}, ""),
+			Pane: paneInfoToView(machineID, mux.PaneInfo{ID: pid, Session: req.Session, WindowName: req.WindowName, Cwd: req.Cwd, ForegroundCmd: "zsh"}, "", nil),
 		}, nil
 	}
 
@@ -2211,7 +2221,7 @@ func (h *Hub) CreateTmuxWindow(ctx context.Context, machineID string, req protoc
 	}, &res); err != nil {
 		return protocol.TmuxPaneActionResponse{}, err
 	}
-	return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, res.Pane, ""), ScreenTail: res.ScreenTail}, nil
+	return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, res.Pane, "", nil), ScreenTail: res.ScreenTail}, nil
 }
 
 func (h *Hub) RunTmuxCommand(ctx context.Context, machineID, paneID string, req protocol.RunTmuxCommandRequest) (protocol.TmuxPaneActionResponse, error) {
@@ -2230,7 +2240,7 @@ func (h *Hub) RunTmuxCommand(ctx context.Context, machineID, paneID string, req 
 			if err != nil {
 				return protocol.TmuxPaneActionResponse{}, err
 			}
-			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, ""), ScreenTail: screen}, nil
+			return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, p, "", nil), ScreenTail: screen}, nil
 		}
 		if m != nil {
 			if err := m.SendText(ctx, paneID, req.Command, 60*time.Millisecond); err != nil {
@@ -2238,7 +2248,7 @@ func (h *Hub) RunTmuxCommand(ctx context.Context, machineID, paneID string, req 
 			}
 		}
 		return protocol.TmuxPaneActionResponse{
-			Pane:       paneInfoToView(machineID, mux.PaneInfo{ID: paneID}, ""),
+			Pane:       paneInfoToView(machineID, mux.PaneInfo{ID: paneID}, "", nil),
 			ScreenTail: "$ " + req.Command,
 		}, nil
 	}
@@ -2255,7 +2265,7 @@ func (h *Hub) RunTmuxCommand(ctx context.Context, machineID, paneID string, req 
 	}, &res); err != nil {
 		return protocol.TmuxPaneActionResponse{}, err
 	}
-	return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, res.Pane, ""), ScreenTail: res.ScreenTail}, nil
+	return protocol.TmuxPaneActionResponse{Pane: paneInfoToView(machineID, res.Pane, "", nil), ScreenTail: res.ScreenTail}, nil
 }
 
 func (h *Hub) SendTmuxKeys(ctx context.Context, machineID, paneID string, req protocol.SendKeysRequest) error {
@@ -2336,7 +2346,7 @@ func (h *Hub) KillTmuxSession(ctx context.Context, machineID, sessionName string
 	return cl.CallRPC(ctx, machineID, "killTmuxSession", cluster.KillTmuxSessionParams{Name: sessionName}, nil)
 }
 
-func paneInfoToView(machineID string, p mux.PaneInfo, trackedSessionID string) protocol.TmuxPaneView {
+func paneInfoToView(machineID string, p mux.PaneInfo, trackedSessionID string, tree []proc.ProcNode) protocol.TmuxPaneView {
 	return protocol.TmuxPaneView{
 		ID:               machineID + ":" + p.ID,
 		MachineID:        machineID,
@@ -2351,6 +2361,7 @@ func paneInfoToView(machineID string, p mux.PaneInfo, trackedSessionID string) p
 		Cwd:              p.Cwd,
 		PaneCoord:        fmt.Sprintf("%s:%d.%d (%s)", p.Session, p.Window, p.Index, p.ID),
 		TrackedSessionID: trackedSessionID,
+		CanLaunch:        trackedSessionID == "" && isIdleShellPane(p, tree),
 	}
 }
 

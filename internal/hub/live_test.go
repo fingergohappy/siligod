@@ -1576,8 +1576,23 @@ func TestIsIdleShellPaneAndBarePaneFiltering(t *testing.T) {
 		t.Fatalf("SyncLocalPanes #1: %v", err)
 	}
 	boot, _ := h.Bootstrap(ctx)
-	if len(boot.Sessions) != 1 || len(boot.BarePanes) != 1 || boot.BarePanes[0].PaneID != "%11" {
-		t.Fatalf("expected 1 session + 1 bare zsh pane %%11, got sessions=%d bare=%+v", len(boot.Sessions), boot.BarePanes)
+	if len(boot.Sessions) != 1 || len(boot.BarePanes) != 1 || boot.BarePanes[0].PaneID != "%11" || !boot.BarePanes[0].CanLaunch {
+		t.Fatalf("expected 1 session + 1 launchable bare zsh pane %%11, got sessions=%d bare=%+v", len(boot.Sessions), boot.BarePanes)
+	}
+
+	// Raw tmux pane list returns all 4 panes, with CanLaunch=true ONLY for idle shell %11.
+	panesResp, err := h.ListTmuxPanes(ctx, "fedora")
+	if err != nil {
+		t.Fatalf("ListTmuxPanes: %v", err)
+	}
+	if len(panesResp.Panes) != 4 {
+		t.Fatalf("expected 4 raw tmux panes, got %d", len(panesResp.Panes))
+	}
+	wantCanLaunch := map[string]bool{"%10": false, "%11": true, "%12": false, "%13": false}
+	for _, pv := range panesResp.Panes {
+		if want, ok := wantCanLaunch[pv.PaneID]; !ok || pv.CanLaunch != want {
+			t.Errorf("pane %s (fg=%s tracked=%s): CanLaunch=%v, want %v", pv.PaneID, pv.Fg, pv.TrackedSessionID, pv.CanLaunch, want)
+		}
 	}
 
 	// Mutate %11 from zsh -> nvim: barePanes must drop to 0.
@@ -1592,7 +1607,7 @@ func TestIsIdleShellPaneAndBarePaneFiltering(t *testing.T) {
 		t.Fatalf("expected 0 bare panes when %%11 runs nvim, got %+v", boot.BarePanes)
 	}
 
-	// Mutate %11 back to -zsh: barePanes must restore to 1.
+	// Mutate %11 back to -zsh: barePanes must restore to 1 with CanLaunch=true.
 	sm.mu.Lock()
 	sm.panes[1].ForegroundCmd = "-zsh"
 	sm.mu.Unlock()
@@ -1600,7 +1615,7 @@ func TestIsIdleShellPaneAndBarePaneFiltering(t *testing.T) {
 		t.Fatalf("SyncLocalPanes #3: %v", err)
 	}
 	boot, _ = h.Bootstrap(ctx)
-	if len(boot.BarePanes) != 1 || boot.BarePanes[0].PaneID != "%11" {
-		t.Fatalf("expected bare pane %%11 restored on -zsh, got %+v", boot.BarePanes)
+	if len(boot.BarePanes) != 1 || boot.BarePanes[0].PaneID != "%11" || !boot.BarePanes[0].CanLaunch {
+		t.Fatalf("expected launchable bare pane %%11 restored on -zsh, got %+v", boot.BarePanes)
 	}
 }
