@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fingergohappy/siligod/internal/mux"
+	"github.com/fingergohappy/siligod/internal/proc"
 	"github.com/fingergohappy/siligod/internal/protocol"
 	"github.com/fingergohappy/siligod/internal/provider"
 	"github.com/fingergohappy/siligod/internal/provider/builtins"
@@ -1503,4 +1504,103 @@ func TestLaunchPresetsBootstrapAndCreateSession(t *testing.T) {
 		t.Fatalf("expected explicit command override 'cl --resume', got %v", sm.sentText)
 	}
 	sm.mu.Unlock()
+}
+
+func TestIsIdleShellPaneAndBarePaneFiltering(t *testing.T) {
+	cases := []struct {
+		name string
+		pane mux.PaneInfo
+		tree []proc.ProcNode
+		want bool
+	}{
+		{name: "zsh", pane: mux.PaneInfo{ForegroundCmd: "zsh"}, want: true},
+		{name: "login -zsh", pane: mux.PaneInfo{ForegroundCmd: "-zsh"}, want: true},
+		{name: "full path /bin/bash", pane: mux.PaneInfo{ForegroundCmd: "/bin/bash"}, want: true},
+		{name: "fish", pane: mux.PaneInfo{ForegroundCmd: "fish"}, want: true},
+		{name: "sh", pane: mux.PaneInfo{ForegroundCmd: "sh"}, want: true},
+		{name: "nu", pane: mux.PaneInfo{ForegroundCmd: "nu"}, want: true},
+		{name: "pwsh", pane: mux.PaneInfo{ForegroundCmd: "pwsh"}, want: true},
+		{name: "empty", pane: mux.PaneInfo{ForegroundCmd: ""}, want: false},
+		{name: "nvim", pane: mux.PaneInfo{ForegroundCmd: "nvim"}, want: false},
+		{name: "vim", pane: mux.PaneInfo{ForegroundCmd: "vim"}, want: false},
+		{name: "htop", pane: mux.PaneInfo{ForegroundCmd: "htop"}, want: false},
+		{name: "tail", pane: mux.PaneInfo{ForegroundCmd: "tail"}, want: false},
+		{name: "ssh", pane: mux.PaneInfo{ForegroundCmd: "ssh"}, want: false},
+		{name: "python3", pane: mux.PaneInfo{ForegroundCmd: "python3"}, want: false},
+		{name: "lazygit", pane: mux.PaneInfo{ForegroundCmd: "lazygit"}, want: false},
+		{
+			name: "idle zsh with background helper (gitstatusd)",
+			pane: mux.PaneInfo{Pid: 100, ForegroundCmd: "zsh"},
+			tree: []proc.ProcNode{
+				{PID: 100, PPID: 1, Stat: "Ss+", Comm: "zsh"},
+				{PID: 101, PPID: 100, Stat: "Sl", Comm: "gitstatusd"},
+			},
+			want: true,
+		},
+		{
+			name: "busy zsh running foreground script",
+			pane: mux.PaneInfo{Pid: 100, ForegroundCmd: "bash"},
+			tree: []proc.ProcNode{
+				{PID: 100, PPID: 1, Stat: "Ss", Comm: "zsh"},
+				{PID: 102, PPID: 100, Stat: "S+", Comm: "bash", Args: "bash deploy.sh"},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := isIdleShellPane(tc.pane, tc.tree); got != tc.want {
+			t.Errorf("%s: isIdleShellPane(%q) = %v, want %v", tc.name, tc.pane.ForegroundCmd, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "barefilter.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	sm := &spyMux{
+		panes: []mux.PaneInfo{
+			{ID: "%10", Session: "work", Window: 0, Index: 0, ForegroundCmd: "agy", Cwd: "/tmp/proj"},
+			{ID: "%11", Session: "work", Window: 1, Index: 0, ForegroundCmd: "zsh", Cwd: "/tmp/ops"},
+			{ID: "%12", Session: "ops", Window: 2, Index: 2, ForegroundCmd: "nvim", Cwd: "/tmp/edit"},
+			{ID: "%13", Session: "ops", Window: 3, Index: 0, ForegroundCmd: "htop", Cwd: "/tmp/mon"},
+		},
+	}
+	h := New(st, "fedora")
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes #1: %v", err)
+	}
+	boot, _ := h.Bootstrap(ctx)
+	if len(boot.Sessions) != 1 || len(boot.BarePanes) != 1 || boot.BarePanes[0].PaneID != "%11" {
+		t.Fatalf("expected 1 session + 1 bare zsh pane %%11, got sessions=%d bare=%+v", len(boot.Sessions), boot.BarePanes)
+	}
+
+	// Mutate %11 from zsh -> nvim: barePanes must drop to 0.
+	sm.mu.Lock()
+	sm.panes[1].ForegroundCmd = "nvim"
+	sm.mu.Unlock()
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes #2: %v", err)
+	}
+	boot, _ = h.Bootstrap(ctx)
+	if len(boot.BarePanes) != 0 {
+		t.Fatalf("expected 0 bare panes when %%11 runs nvim, got %+v", boot.BarePanes)
+	}
+
+	// Mutate %11 back to -zsh: barePanes must restore to 1.
+	sm.mu.Lock()
+	sm.panes[1].ForegroundCmd = "-zsh"
+	sm.mu.Unlock()
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes #3: %v", err)
+	}
+	boot, _ = h.Bootstrap(ctx)
+	if len(boot.BarePanes) != 1 || boot.BarePanes[0].PaneID != "%11" {
+		t.Fatalf("expected bare pane %%11 restored on -zsh, got %+v", boot.BarePanes)
+	}
 }

@@ -83,7 +83,7 @@ type MachineNode struct {
 	SessionCount int    `json:"sessionCount"`
 }
 
-// BarePane describes a terminal pane not currently running a tracked coding agent.
+// BarePane describes an idle shell terminal pane eligible for launching a coding agent.
 type BarePane struct {
 	ID        string `json:"id"`
 	MachineID string `json:"machineId"`

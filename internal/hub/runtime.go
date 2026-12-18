@@ -112,6 +112,63 @@ func (h *Hub) isLocalMachine(machineID string) bool {
 		strings.EqualFold(machineID, h.machineID)
 }
 
+var idleShellCommands = map[string]struct{}{
+	"sh":      {},
+	"bash":    {},
+	"zsh":     {},
+	"fish":    {},
+	"dash":    {},
+	"ash":     {},
+	"ksh":     {},
+	"mksh":    {},
+	"tcsh":    {},
+	"csh":     {},
+	"nu":      {},
+	"nushell": {},
+	"pwsh":    {},
+	"elvish":  {},
+	"xonsh":   {},
+}
+
+// isShellCommand reports whether tmux's pane_current_command denotes an interactive shell.
+func isShellCommand(cmd string) bool {
+	s := strings.TrimSpace(cmd)
+	if s == "" {
+		return false
+	}
+	s = strings.TrimPrefix(s, "-")
+	if strings.Contains(s, "/") {
+		s = filepath.Base(s)
+	}
+	s = strings.TrimPrefix(s, "-")
+	s = strings.ToLower(strings.TrimSpace(s))
+	_, ok := idleShellCommands[s]
+	return ok
+}
+
+// isIdleShellPane reports whether a non-agent tmux pane is sitting at an idle interactive shell
+// prompt where launching an agent or command is safe. Panes running foreground editors/tools
+// (e.g. nvim, vim, htop, tail, ssh) or foreground child scripts are excluded from barePanes.
+func isIdleShellPane(p mux.PaneInfo, tree []proc.ProcNode) bool {
+	if !isShellCommand(p.ForegroundCmd) {
+		return false
+	}
+	if len(tree) == 0 || p.Pid <= 0 {
+		return true
+	}
+	for _, n := range tree {
+		if n.PID == p.Pid {
+			continue
+		}
+		// Any descendant process still attached to the terminal's foreground process group ('+')
+		// indicates the shell is busy (e.g., running a shell script or subcommand), not idle.
+		if strings.Contains(n.Stat, "+") {
+			return false
+		}
+	}
+	return true
+}
+
 // SyncLocalPanes discovers local tmux panes, identifies running coding agents and bare shell panes,
 // refreshes ctx%/quota snapshots, reaps dead local panes, and updates the local transcript watcher.
 func (h *Hub) SyncLocalPanes(ctx context.Context) error {
@@ -148,14 +205,16 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 			ProcessTree: tree,
 		})
 		if hit == nil {
-			bpID := h.machineID + ":" + p.ID
-			newBare[bpID] = protocol.BarePane{
-				ID:        bpID,
-				MachineID: h.machineID,
-				PaneID:    p.ID,
-				PaneCoord: fmt.Sprintf("%s:%d.%d (%s)", p.Session, p.Window, p.Index, p.ID),
-				Proc:      p.ForegroundCmd,
-				Cwd:       p.Cwd,
+			if isIdleShellPane(p, tree) {
+				bpID := h.machineID + ":" + p.ID
+				newBare[bpID] = protocol.BarePane{
+					ID:        bpID,
+					MachineID: h.machineID,
+					PaneID:    p.ID,
+					PaneCoord: fmt.Sprintf("%s:%d.%d (%s)", p.Session, p.Window, p.Index, p.ID),
+					Proc:      p.ForegroundCmd,
+					Cwd:       p.Cwd,
+				}
 			}
 			continue
 		}
@@ -495,6 +554,9 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 	}
 	for _, p := range allPanes {
 		if _, isAgent := agentPanes[p.ID]; isAgent {
+			continue
+		}
+		if !isIdleShellPane(p, nil) {
 			continue
 		}
 		bpID := nodeID + ":" + p.ID
