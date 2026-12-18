@@ -632,10 +632,20 @@ func (d *Driver) ResizePane(ctx context.Context, paneID string, cols, rows int) 
 	colsStr := strconv.Itoa(cols)
 	rowsStr := strconv.Itoa(rows)
 
-	if out, _, qErr := d.run(ctx, 3*time.Second, "display-message", "-p", "-t", paneID, "#{window_panes}"); qErr == nil {
-		if windowPanes, pErr := strconv.Atoi(strings.TrimSpace(out)); pErr == nil && windowPanes <= 1 {
-			if _, _, winErr := d.run(ctx, 3*time.Second, "resize-window", "-t", paneID, "-x", colsStr, "-y", rowsStr); winErr == nil {
+	if out, _, qErr := d.run(ctx, 3*time.Second, "display-message", "-p", "-t", paneID, "#{window_panes}\t#{pane_width}\t#{pane_height}"); qErr == nil {
+		parts := strings.Split(strings.TrimSpace(out), "\t")
+		if len(parts) >= 3 {
+			curCols, cErr := strconv.Atoi(strings.TrimSpace(parts[1]))
+			curRows, rErr := strconv.Atoi(strings.TrimSpace(parts[2]))
+			if cErr == nil && rErr == nil && curCols == cols && curRows == rows {
 				return nil
+			}
+		}
+		if len(parts) >= 1 {
+			if windowPanes, pErr := strconv.Atoi(strings.TrimSpace(parts[0])); pErr == nil && windowPanes <= 1 {
+				if _, _, winErr := d.run(ctx, 3*time.Second, "resize-window", "-t", paneID, "-x", colsStr, "-y", rowsStr); winErr == nil {
+					return nil
+				}
 			}
 		}
 	}

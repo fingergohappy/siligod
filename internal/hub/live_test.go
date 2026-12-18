@@ -911,19 +911,27 @@ func TestVT100TerminalStreamAndRawInput(t *testing.T) {
 	}
 	sm.mu.Unlock()
 
-	// ResizeTerminal resizes pane and pushes fresh snapshot frame.
+	// Overlapping ResizeTerminal calls debounce to a single post-resize snapshot with actual geometry.
+	if err := h.ResizeTerminal(ctx, sess.ID, 55, 30); err != nil {
+		t.Fatalf("ResizeTerminal 1: %v", err)
+	}
 	if err := h.ResizeTerminal(ctx, sess.ID, 60, 30); err != nil {
-		t.Fatalf("ResizeTerminal: %v", err)
+		t.Fatalf("ResizeTerminal 2: %v", err)
 	}
 	select {
 	case ev := <-ch2:
 		var p protocol.TerminalFramePayload
 		_ = json.Unmarshal(ev.Payload, &p)
-		if !p.Snapshot {
-			t.Fatalf("expected snapshot frame after resize, got %+v", p)
+		if !p.Snapshot || p.Cols != 120 || p.Rows != 40 {
+			t.Fatalf("expected snapshot frame with actual 120x40 after resize, got %+v", p)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for post-resize snapshot")
+	}
+	select {
+	case dup := <-ch2:
+		t.Fatalf("expected overlapping resizes to emit only 1 snapshot, got extra %s", string(dup.Payload))
+	case <-time.After(220 * time.Millisecond):
 	}
 }
 

@@ -73,6 +73,19 @@ const (
 	maxSnapshotScrollback     = 500
 )
 
+var (
+	controlCoalesceWindow   = 20 * time.Millisecond
+	controlCursorHiddenHold = 35 * time.Millisecond
+	controlSyncOutputHold   = 80 * time.Millisecond
+	controlLayoutDebounce   = 200 * time.Millisecond
+	controlMaxCoalesceBytes = 64 * 1024
+
+	seqSyncOutputBegin = []byte("\x1b[?2026h")
+	seqSyncOutputEnd   = []byte("\x1b[?2026l")
+	seqCursorHide      = []byte("\x1b[?25l")
+	seqCursorShow      = []byte("\x1b[?25h")
+)
+
 // FormatVT100Snapshot converts a raw `tmux capture-pane -e -p` (optionally with `-S -N` scrollback)
 // capture into a self-contained VT100 reset+CRLF+cursor-position sequence ready to feed into a terminal emulator.
 func FormatVT100Snapshot(captured string, cols, rows, cursorX, cursorY int) []byte {
@@ -92,16 +105,18 @@ func FormatVT100Snapshot(captured string, cols, rows, cursorX, cursorY int) []by
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(len(captured) + 64)
+	buf.Grow(len(captured) + 80)
 	// Reset SGR attributes, clear visible display + stale scrollback (\x1b[3J), and move cursor to top-left (1;1).
-	buf.WriteString("\x1b[0m\x1b[2J\x1b[3J\x1b[H")
+	// Disable auto-wrap (\x1b[?7l) while painting pre-wrapped tmux rows so emoji/CJK wcwidth differences never
+	// accidentally wrap onto extra lines and shift subsequent relative cursor updates, then restore (\x1b[?7h).
+	buf.WriteString("\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[?7l")
 	for i, ln := range lines {
 		if i > 0 {
 			buf.WriteString("\r\n")
 		}
 		buf.WriteString(strings.TrimRight(ln, "\r"))
 	}
-	buf.WriteString("\x1b[0m")
+	buf.WriteString("\x1b[?7h\x1b[0m")
 
 	row1 := cursorY + 1
 	if row1 < 1 {
@@ -257,9 +272,209 @@ func (d *Driver) StreamOutput(ctx context.Context, paneID string) (<-chan mux.Te
 	return ch, nil
 }
 
+type controlEventKind uint8
+
+const (
+	controlEventOutput controlEventKind = iota + 1
+	controlEventLayout
+)
+
+type controlEvent struct {
+	kind controlEventKind
+	data []byte
+	cols int
+	rows int
+}
+
+func stopTimerSafe(t *time.Timer, armed *bool) {
+	if *armed {
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		*armed = false
+	}
+}
+
+func armTimerSafe(t *time.Timer, armed *bool, d time.Duration) {
+	stopTimerSafe(t, armed)
+	if d < 0 {
+		d = 0
+	}
+	t.Reset(d)
+	*armed = true
+}
+
+func updateSyncMarkers(tail *[]byte, chunk []byte, syncOpen, cursorHiddenOpen *bool) {
+	const maxTail = 16
+	win := make([]byte, 0, len(*tail)+len(chunk))
+	win = append(win, *tail...)
+	win = append(win, chunk...)
+
+	if s, e := bytes.LastIndex(win, seqSyncOutputBegin), bytes.LastIndex(win, seqSyncOutputEnd); s >= 0 || e >= 0 {
+		*syncOpen = s > e
+	}
+	if h, s := bytes.LastIndex(win, seqCursorHide), bytes.LastIndex(win, seqCursorShow); h >= 0 || s >= 0 {
+		*cursorHiddenOpen = h > s
+	}
+
+	if len(win) > maxTail {
+		*tail = append((*tail)[:0], win[len(win)-maxTail:]...)
+	} else {
+		*tail = append((*tail)[:0], win...)
+	}
+}
+
+func runControlCoalesceLoop(
+	ctx context.Context,
+	paneID string,
+	evCh <-chan controlEvent,
+	curCols, curRows *int,
+	nextSeq func() uint64,
+	captureSnap func(context.Context) (mux.TerminalFrame, error),
+	emit func(mux.TerminalFrame) bool,
+) error {
+	var (
+		pending          []byte
+		pendingStarted   time.Time
+		scanTail         []byte
+		syncOpen         bool
+		cursorHiddenOpen bool
+	)
+
+	flushTimer := time.NewTimer(time.Hour)
+	flushArmed := true
+	stopTimerSafe(flushTimer, &flushArmed)
+	defer stopTimerSafe(flushTimer, &flushArmed)
+
+	layoutTimer := time.NewTimer(time.Hour)
+	layoutArmed := true
+	stopTimerSafe(layoutTimer, &layoutArmed)
+	defer stopTimerSafe(layoutTimer, &layoutArmed)
+
+	flushPending := func() bool {
+		stopTimerSafe(flushTimer, &flushArmed)
+		if len(pending) == 0 {
+			pendingStarted = time.Time{}
+			scanTail = scanTail[:0]
+			syncOpen = false
+			cursorHiddenOpen = false
+			return true
+		}
+		frame := mux.TerminalFrame{
+			PaneID:   paneID,
+			Data:     bytes.Clone(pending),
+			SeqNo:    nextSeq(),
+			Cols:     *curCols,
+			Rows:     *curRows,
+			Snapshot: false,
+			TS:       time.Now().UTC(),
+		}
+		pending = pending[:0]
+		pendingStarted = time.Time{}
+		scanTail = scanTail[:0]
+		syncOpen = false
+		cursorHiddenOpen = false
+		return emit(frame)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev, ok := <-evCh:
+			if !ok {
+				_ = flushPending()
+				return nil
+			}
+			switch ev.kind {
+			case controlEventOutput:
+				if len(ev.data) == 0 {
+					continue
+				}
+				if pendingStarted.IsZero() {
+					pendingStarted = time.Now()
+				}
+				pending = append(pending, ev.data...)
+				updateSyncMarkers(&scanTail, ev.data, &syncOpen, &cursorHiddenOpen)
+
+				if len(pending) >= controlMaxCoalesceBytes {
+					if !flushPending() {
+						return ctx.Err()
+					}
+					continue
+				}
+
+				hold := controlCoalesceWindow
+				if syncOpen {
+					hold = controlSyncOutputHold
+				} else if cursorHiddenOpen {
+					hold = controlCursorHiddenHold
+				}
+				remaining := time.Until(pendingStarted.Add(hold))
+				if remaining <= 0 {
+					if !flushPending() {
+						return ctx.Err()
+					}
+				} else {
+					armTimerSafe(flushTimer, &flushArmed, remaining)
+				}
+
+			case controlEventLayout:
+				if ev.cols > 0 && ev.rows > 0 && (ev.cols != *curCols || ev.rows != *curRows) {
+					if !flushPending() {
+						return ctx.Err()
+					}
+					*curCols, *curRows = ev.cols, ev.rows
+					if captureSnap != nil {
+						armTimerSafe(layoutTimer, &layoutArmed, controlLayoutDebounce)
+					}
+				}
+			}
+
+		case <-flushTimer.C:
+			flushArmed = false
+			if !flushPending() {
+				return ctx.Err()
+			}
+
+		case <-layoutTimer.C:
+			layoutArmed = false
+			if captureSnap == nil {
+				continue
+			}
+			snap, err := captureSnap(ctx)
+			if err != nil || len(snap.Data) == 0 {
+				continue
+			}
+			// Snapshot replaces full visible state; clear pre-snapshot buffered bytes and update geometry.
+			stopTimerSafe(flushTimer, &flushArmed)
+			pending = pending[:0]
+			pendingStarted = time.Time{}
+			scanTail = scanTail[:0]
+			syncOpen = false
+			cursorHiddenOpen = false
+			if snap.Cols > 0 {
+				*curCols = snap.Cols
+			}
+			if snap.Rows > 0 {
+				*curRows = snap.Rows
+			}
+			if !emit(snap) {
+				return ctx.Err()
+			}
+		}
+	}
+}
+
 func (d *Driver) runControlStream(ctx context.Context, sessionName, paneID string, curCols, curRows *int, ch chan<- mux.TerminalFrame) error {
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
 	// `-C` runs tmux control mode over pipes without requiring a TTY; `-f ignore-size` prevents resizing the user's window.
-	cmd := exec.CommandContext(ctx, d.bin(), d.baseArgs("-C", "attach-session", "-t", "="+sessionName, "-f", "ignore-size")...)
+	cmd := exec.CommandContext(streamCtx, d.bin(), d.baseArgs("-C", "attach-session", "-t", "="+sessionName, "-f", "ignore-size")...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -276,39 +491,66 @@ func (d *Driver) runControlStream(ctx context.Context, sessionName, paneID strin
 		return err
 	}
 
+	evCh := make(chan controlEvent, 256)
+	readErrCh := make(chan error, 1)
+	go func() {
+		defer close(evCh)
+		reader := bufio.NewReaderSize(stdout, 64*1024)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if len(line) > 0 {
+				if strings.HasPrefix(line, "%layout-change ") {
+					if c, r, _, _, _, gErr := d.queryPaneGeometry(streamCtx, paneID); gErr == nil {
+						select {
+						case evCh <- controlEvent{kind: controlEventLayout, cols: c, rows: r}:
+						case <-streamCtx.Done():
+							readErrCh <- streamCtx.Err()
+							return
+						}
+					}
+				} else if pid, data, ok := ParseControlOutputLine(line); ok && pid == paneID && len(data) > 0 {
+					select {
+					case evCh <- controlEvent{kind: controlEventOutput, data: bytes.Clone(data)}:
+					case <-streamCtx.Done():
+						readErrCh <- streamCtx.Err()
+						return
+					}
+				}
+			}
+			if readErr != nil {
+				readErrCh <- readErr
+				return
+			}
+		}
+	}()
+
 	defer func() {
+		streamCancel()
 		_, _ = io.WriteString(stdin, "detach-client\n")
 		_ = stdin.Close()
 		_ = cmd.Wait()
+		<-readErrCh
 	}()
 
-	reader := bufio.NewReaderSize(stdout, 64*1024)
-	for {
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			if strings.HasPrefix(line, "%layout-change ") {
-				if c, r, _, _, _, gErr := d.queryPaneGeometry(ctx, paneID); gErr == nil {
-					*curCols, *curRows = c, r
-				}
-			} else if pid, data, ok := ParseControlOutputLine(line); ok && pid == paneID && len(data) > 0 {
-				frame := mux.TerminalFrame{
-					PaneID:   paneID,
-					Data:     bytes.Clone(data),
-					SeqNo:    d.frameSeq.Add(1),
-					Cols:     *curCols,
-					Rows:     *curRows,
-					Snapshot: false,
-					TS:       time.Now().UTC(),
-				}
-				select {
-				case ch <- frame:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+	loopErr := runControlCoalesceLoop(
+		streamCtx,
+		paneID,
+		evCh,
+		curCols,
+		curRows,
+		func() uint64 { return d.frameSeq.Add(1) },
+		func(c context.Context) (mux.TerminalFrame, error) { return d.CaptureTerminalSnapshot(c, paneID) },
+		func(frame mux.TerminalFrame) bool {
+			select {
+			case ch <- frame:
+				return true
+			case <-streamCtx.Done():
+				return false
 			}
-		}
-		if err != nil {
-			return err
-		}
+		},
+	)
+	if loopErr != nil {
+		return loopErr
 	}
+	return nil
 }

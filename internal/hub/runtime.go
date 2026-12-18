@@ -73,6 +73,9 @@ func (h *Hub) SetCluster(b *cluster.HubBridge) {
 				if rows <= 0 {
 					rows = 24
 				}
+				if f.Snapshot && h.isDuplicateRecentSnapshot(sessID, cols, rows, 250*time.Millisecond) {
+					return
+				}
 				h.BroadcastTerminalBytes(sessID, f.Data, cols, rows, f.Snapshot)
 			}
 		}
@@ -1229,6 +1232,7 @@ func (h *Hub) startLiveTerminalStream(sessionID string) {
 		if err != nil {
 			return
 		}
+		seenInitialSnap := false
 		for f := range frames {
 			cols, rows := f.Cols, f.Rows
 			if cols <= 0 {
@@ -1237,9 +1241,22 @@ func (h *Hub) startLiveTerminalStream(sessionID string) {
 			if rows <= 0 {
 				rows = 24
 			}
+			if f.Snapshot {
+				if seenInitialSnap && h.isDuplicateRecentSnapshot(sessionID, cols, rows, 250*time.Millisecond) {
+					continue
+				}
+				seenInitialSnap = true
+			}
 			h.BroadcastTerminalBytes(sessionID, f.Data, cols, rows, f.Snapshot)
 		}
 	}()
+}
+
+func (h *Hub) isDuplicateRecentSnapshot(sessionID string, cols, rows int, window time.Duration) bool {
+	h.mu.RLock()
+	prev := h.lastTermSnap[sessionID]
+	h.mu.RUnlock()
+	return prev.cols == cols && prev.rows == rows && !prev.at.IsZero() && time.Since(prev.at) < window
 }
 
 func (h *Hub) captureLiveTerminalSnapshot(ctx context.Context, sessionID string) (mux.TerminalFrame, bool) {

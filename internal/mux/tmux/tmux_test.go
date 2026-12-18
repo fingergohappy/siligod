@@ -51,15 +51,136 @@ func TestParseListPanesAndControlModeOctal(t *testing.T) {
 		}
 	}
 	vt := string(FormatVT100Snapshot(sb.String(), 100, 40, 5, 12))
-	if !strings.HasPrefix(vt, "\x1b[0m\x1b[2J\x1b[3J\x1b[H") {
-		t.Fatalf("missing VT100 reset+3J prefix: %q", vt[:24])
+	if !strings.HasPrefix(vt, "\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[?7l") {
+		t.Fatalf("missing VT100 reset+3J+DECAWM-off prefix: %q", vt[:30])
 	}
 	if !strings.Contains(vt, "line-00\r\n") || !strings.Contains(vt, "line-99") {
 		t.Fatalf("expected CRLF lines and scrollback lines > rows preserved")
 	}
-	if !strings.HasSuffix(vt, "\x1b[0m\x1b[13;6H") {
-		t.Fatalf("expected cursor at 13;6, got suffix %q", vt[len(vt)-20:])
+	if !strings.HasSuffix(vt, "\x1b[?7h\x1b[0m\x1b[13;6H") {
+		t.Fatalf("expected DECAWM-on + cursor at 13;6, got suffix %q", vt[len(vt)-25:])
 	}
+}
+
+func TestControlFrameCoalescer(t *testing.T) {
+	origWin := controlCoalesceWindow
+	origCursor := controlCursorHiddenHold
+	origSync := controlSyncOutputHold
+	origLayout := controlLayoutDebounce
+	controlCoalesceWindow = 15 * time.Millisecond
+	controlCursorHiddenHold = 45 * time.Millisecond
+	controlSyncOutputHold = 70 * time.Millisecond
+	controlLayoutDebounce = 30 * time.Millisecond
+	t.Cleanup(func() {
+		controlCoalesceWindow = origWin
+		controlCursorHiddenHold = origCursor
+		controlSyncOutputHold = origSync
+		controlLayoutDebounce = origLayout
+	})
+
+	runCase := func(t *testing.T, feed func(evCh chan<- controlEvent), captureSnap func(context.Context) (mux.TerminalFrame, error)) []mux.TerminalFrame {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		evCh := make(chan controlEvent, 64)
+		var out []mux.TerminalFrame
+		var seq uint64
+		cols, rows := 105, 46
+		go func() {
+			defer close(evCh)
+			feed(evCh)
+		}()
+		err := runControlCoalesceLoop(
+			ctx,
+			"%31",
+			evCh,
+			&cols,
+			&rows,
+			func() uint64 { seq++; return seq },
+			captureSnap,
+			func(f mux.TerminalFrame) bool {
+				out = append(out, f)
+				return true
+			},
+		)
+		if err != nil {
+			t.Fatalf("runControlCoalesceLoop: %v", err)
+		}
+		return out
+	}
+
+	t.Run("merges rapid burst within coalesce window", func(t *testing.T) {
+		frames := runCase(t, func(evCh chan<- controlEvent) {
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("part1-")}
+			time.Sleep(3 * time.Millisecond)
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("part2-")}
+			time.Sleep(3 * time.Millisecond)
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("part3")}
+			time.Sleep(30 * time.Millisecond)
+		}, nil)
+		if len(frames) != 1 || string(frames[0].Data) != "part1-part2-part3" || frames[0].Cols != 105 || frames[0].Rows != 46 {
+			t.Fatalf("expected 1 coalesced frame, got %d: %+v", len(frames), frames)
+		}
+	})
+
+	t.Run("holds split DEC 2026 sync output into one atomic frame", func(t *testing.T) {
+		frames := runCase(t, func(evCh chan<- controlEvent) {
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("\x1b[?2026h\x1b[2Jfirst-half")}
+			time.Sleep(25 * time.Millisecond) // longer than 15ms normal window, shorter than 70ms sync hold
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("-second-half\x1b[?2026l")}
+			time.Sleep(25 * time.Millisecond)
+		}, nil)
+		if len(frames) != 1 || string(frames[0].Data) != "\x1b[?2026h\x1b[2Jfirst-half-second-half\x1b[?2026l" {
+			t.Fatalf("expected 1 atomic DEC 2026 frame, got %d: %+v", len(frames), frames)
+		}
+	})
+
+	t.Run("holds split cursor-hidden agy redraw into one atomic frame", func(t *testing.T) {
+		frames := runCase(t, func(evCh chan<- controlEvent) {
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("\x1b[?25l\x1b[40Aline1")}
+			time.Sleep(22 * time.Millisecond) // longer than 15ms normal window, shorter than 45ms cursor hold
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("line2\x1b[?25h")}
+			time.Sleep(25 * time.Millisecond)
+		}, nil)
+		if len(frames) != 1 || string(frames[0].Data) != "\x1b[?25l\x1b[40Aline1line2\x1b[?25h" {
+			t.Fatalf("expected 1 atomic cursor-hidden frame, got %d: %+v", len(frames), frames)
+		}
+	})
+
+	t.Run("flushes unclosed DEC 2026 after max hold without hanging", func(t *testing.T) {
+		frames := runCase(t, func(evCh chan<- controlEvent) {
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("\x1b[?2026hunclosed")}
+			time.Sleep(95 * time.Millisecond)
+		}, nil)
+		if len(frames) != 1 || string(frames[0].Data) != "\x1b[?2026hunclosed" {
+			t.Fatalf("expected unclosed sync frame to flush at hold deadline, got %d: %+v", len(frames), frames)
+		}
+	})
+
+	t.Run("layout change flushes old size and emits debounced snapshot with new size", func(t *testing.T) {
+		frames := runCase(t, func(evCh chan<- controlEvent) {
+			evCh <- controlEvent{kind: controlEventOutput, data: []byte("before-resize")}
+			evCh <- controlEvent{kind: controlEventLayout, cols: 80, rows: 30}
+			time.Sleep(60 * time.Millisecond)
+		}, func(_ context.Context) (mux.TerminalFrame, error) {
+			return mux.TerminalFrame{
+				PaneID:   "%31",
+				Data:     []byte("\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[?7lresized\x1b[?7h\x1b[0m\x1b[1;1H"),
+				Cols:     80,
+				Rows:     30,
+				Snapshot: true,
+			}, nil
+		})
+		if len(frames) != 2 {
+			t.Fatalf("expected 2 frames (old output + layout snapshot), got %d: %+v", len(frames), frames)
+		}
+		if frames[0].Snapshot || frames[0].Cols != 105 || frames[0].Rows != 46 || string(frames[0].Data) != "before-resize" {
+			t.Fatalf("unexpected pre-resize frame: %+v", frames[0])
+		}
+		if !frames[1].Snapshot || frames[1].Cols != 80 || frames[1].Rows != 30 {
+			t.Fatalf("unexpected post-layout snapshot frame: %+v", frames[1])
+		}
+	})
 }
 
 func TestIsolatedTmuxEndToEndAndControlModeStream(t *testing.T) {

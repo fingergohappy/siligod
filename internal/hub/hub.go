@@ -64,6 +64,12 @@ type liveActivityTrack struct {
 	lastPending string
 }
 
+type termSnapStamp struct {
+	cols int
+	rows int
+	at   time.Time
+}
+
 type providerDefaults struct {
 	Models   []protocol.ModelOption
 	Commands []protocol.SlashCommand
@@ -85,6 +91,8 @@ type Hub struct {
 	onlineClients map[uint64]clientPresence
 	termSubs      map[string]map[uint64]chan protocol.EventEnvelope
 	termLive      map[string]context.CancelFunc
+	termResizeGen map[string]uint64
+	lastTermSnap  map[string]termSnapStamp
 	termFrameSeq  atomic.Uint64
 	nextSubID     atomic.Uint64
 	nextEntitySeq atomic.Uint64
@@ -132,6 +140,8 @@ func New(st *store.Store, machineID string) *Hub {
 		onlineClients: make(map[uint64]clientPresence),
 		termSubs:        make(map[string]map[uint64]chan protocol.EventEnvelope),
 		termLive:        make(map[string]context.CancelFunc),
+		termResizeGen:   make(map[string]uint64),
+		lastTermSnap:    make(map[string]termSnapStamp),
 		liveMeta:        make(map[string]liveSessionMeta),
 		historyHydrated: make(map[string]bool),
 		historyEmptyAt:  make(map[string]time.Time),
@@ -1624,15 +1634,36 @@ func (h *Hub) ResizeTerminal(ctx context.Context, sessionID string, cols, rows i
 		}
 		return err
 	}
+	h.mu.Lock()
+	h.termResizeGen[sessionID]++
+	gen := h.termResizeGen[sessionID]
+	h.mu.Unlock()
+
 	if err := h.resizeLiveTerminal(ctx, sess, cols, rows); err != nil {
 		return err
 	}
 	go func() {
 		// Brief grace window so TUI apps handle SIGWINCH and repaint before we capture.
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
+		h.mu.RLock()
+		superseded := h.termResizeGen[sessionID] != gen
+		h.mu.RUnlock()
+		if superseded {
+			return
+		}
 		snapCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		if frame, ok := h.captureLiveTerminalSnapshot(snapCtx, sessionID); ok && len(frame.Data) > 0 {
+			h.mu.RLock()
+			superseded = h.termResizeGen[sessionID] != gen
+			prev := h.lastTermSnap[sessionID]
+			h.mu.RUnlock()
+			if superseded {
+				return
+			}
+			if prev.cols == frame.Cols && prev.rows == frame.Rows && time.Since(prev.at) < 220*time.Millisecond {
+				return
+			}
 			h.BroadcastTerminalBytes(sessionID, frame.Data, frame.Cols, frame.Rows, true)
 		}
 	}()
@@ -1814,7 +1845,7 @@ func (h *Hub) OnlineDeviceIDs() []string {
 // Multiple clients share a single underlying tmux -C / remote terminal stream via reference counting.
 func (h *Hub) SubscribeTerminal(sessionID string) (uint64, <-chan protocol.EventEnvelope, func()) {
 	id := h.nextSubID.Add(1)
-	ch := make(chan protocol.EventEnvelope, 64)
+	ch := make(chan protocol.EventEnvelope, 256)
 
 	h.mu.Lock()
 	if h.termSubs[sessionID] == nil {
@@ -1925,6 +1956,12 @@ func (h *Hub) BroadcastTerminalBytes(sessionID string, raw []byte, cols, rows in
 		Type:      protocol.EventTerminalFrame,
 		SessionID: sessionID,
 		Payload:   payload,
+	}
+
+	if snapshot {
+		h.mu.Lock()
+		h.lastTermSnap[sessionID] = termSnapStamp{cols: cols, rows: rows, at: time.Now()}
+		h.mu.Unlock()
 	}
 
 	h.mu.RLock()
