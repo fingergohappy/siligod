@@ -99,10 +99,11 @@ func TestIsolatedTmuxEndToEndAndControlModeStream(t *testing.T) {
 		t.Fatalf("StreamOutput: %v", err)
 	}
 
-	// Give tmux -CC a brief moment to attach, then send a unique echo marker.
+	// Give tmux -CC a brief moment to attach, then send a unique echo marker via printf
+	// so the marker only appears in real shell stdout (never the PTY input echo).
 	time.Sleep(300 * time.Millisecond)
 	marker := "SILIGOD_CC_MARKER_9876"
-	if err := drv.SendText(ctx, pane.ID, "echo "+marker, 50*time.Millisecond); err != nil {
+	if err := drv.SendText(ctx, pane.ID, "printf '%s_%s\\n' SILIGOD_CC MARKER_9876", 50*time.Millisecond); err != nil {
 		t.Fatalf("SendText: %v", err)
 	}
 
@@ -135,17 +136,23 @@ func TestIsolatedTmuxEndToEndAndControlModeStream(t *testing.T) {
 	}
 
 	// Verify CapturePane honors lines > 28 (no hardcoded 28-line cap) and CaptureTerminalSnapshot includes scrollback.
-	if err := drv.SendText(ctx, pane.ID, "seq 1 40 | awk '{printf \"HIST_ROW_%02d\\n\", $1}'", 50*time.Millisecond); err != nil {
+	if err := drv.SendText(ctx, pane.ID, "printf 'HIST_ROW_%02d\\n' $(seq 1 40)", 50*time.Millisecond); err != nil {
 		t.Fatalf("SendText seq: %v", err)
 	}
-	time.Sleep(350 * time.Millisecond)
-
-	capMany, err := drv.CapturePane(ctx, pane.ID, 60, false)
-	if err != nil {
-		t.Fatalf("CapturePane 60: %v", err)
-	}
-	if gotLines := len(strings.Split(capMany, "\n")); gotLines <= 28 {
-		t.Fatalf("expected CapturePane(60) to return >28 lines, got %d", gotLines)
+	var capMany string
+	histDeadline := time.Now().Add(4 * time.Second)
+	for {
+		capMany, err = drv.CapturePane(ctx, pane.ID, 60, false)
+		if err != nil {
+			t.Fatalf("CapturePane 60: %v", err)
+		}
+		if strings.Contains(capMany, "HIST_ROW_40") && len(strings.Split(capMany, "\n")) > 28 {
+			break
+		}
+		if time.Now().After(histDeadline) {
+			t.Fatalf("expected CapturePane(60) to return >28 lines containing HIST_ROW_40, got %d lines: %q", len(strings.Split(capMany, "\n")), capMany)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Verify VT100 snapshot returns exact geometry, scrollback history, and snapshot=true.
@@ -162,13 +169,20 @@ func TestIsolatedTmuxEndToEndAndControlModeStream(t *testing.T) {
 
 	// Verify SendRawInput injects bytes via -H without appending Enter, then Enter executes it.
 	rawMarker := "RAW_HEX_OK_42"
-	if err := drv.SendRawInput(ctx, pane.ID, []byte("echo "+rawMarker+"\r")); err != nil {
+	if err := drv.SendRawInput(ctx, pane.ID, []byte("printf '%s_%s\\n' RAW_HEX OK_42\r")); err != nil {
 		t.Fatalf("SendRawInput: %v", err)
 	}
-	time.Sleep(250 * time.Millisecond)
-	capRaw, err := drv.CapturePane(ctx, pane.ID, 20, false)
-	if err != nil || !strings.Contains(capRaw, rawMarker) {
-		t.Fatalf("CapturePane missing rawMarker after SendRawInput: err=%v text=%q", err, capRaw)
+	var capRaw string
+	rawDeadline := time.Now().Add(3 * time.Second)
+	for {
+		capRaw, err = drv.CapturePane(ctx, pane.ID, 20, false)
+		if err == nil && strings.Contains(capRaw, rawMarker) {
+			break
+		}
+		if time.Now().After(rawDeadline) {
+			t.Fatalf("CapturePane missing rawMarker after SendRawInput: err=%v text=%q", err, capRaw)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	if err := drv.SendKey(ctx, pane.ID, "C-l"); err != nil {
