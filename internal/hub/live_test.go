@@ -1666,3 +1666,121 @@ func TestReconcileScreenActivityStatusTransitions(t *testing.T) {
 		t.Fatalf("expected busy screen to flip idle->running: ch=%v idle=%v status=%s", ch, idle, quiet.Status)
 	}
 }
+
+func TestAgyAskQuestionSubmitAndTerminalAutoResolve(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "askq.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	sm := &spyMux{
+		panes: []mux.PaneInfo{
+			{ID: "%2", Session: "ios", Window: 1, Index: 1, ForegroundCmd: "agy", Cwd: "/tmp/ios"},
+		},
+	}
+	h := New(st, "fedora")
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes: %v", err)
+	}
+	boot, _ := h.Bootstrap(ctx)
+	sid := boot.Sessions[0].ID
+	yes := true
+	if _, err := h.PatchSession(ctx, sid, protocol.PatchSessionRequest{Attached: &yes}); err != nil {
+		t.Fatalf("PatchSession attach: %v", err)
+	}
+
+	qs := []protocol.PromptQuestion{
+		{
+			ID:       "q1",
+			Question: "选项卡片渲染怎么样？",
+			Options: []protocol.PromptQuestionOption{
+				{ID: "opt-1", Label: "渲染完美"},
+				{ID: "opt-2", Label: "还要微调"},
+			},
+		},
+	}
+
+	// 1. Live question entry creates PendingQuestion + StatusWaiting + TimelineQuestion.
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "选项卡片渲染怎么样？", Questions: qs}})
+	boot, _ = h.Bootstrap(ctx)
+	if len(boot.PendingQuestions) != 1 || boot.PendingQuestions[0].Status != protocol.QuestionPending {
+		t.Fatalf("expected 1 pending question, got %+v", boot.PendingQuestions)
+	}
+	askID := boot.PendingQuestions[0].AskID
+	if boot.Sessions[0].Status != protocol.StatusWaiting {
+		t.Fatalf("expected session status=waiting, got %s", boot.Sessions[0].Status)
+	}
+
+	// 2. SubmitAnswer sends Escape + structured answer text to tmux pane and updates Timeline status.
+	ansResp, err := h.SubmitAnswer(ctx, sid, protocol.AnswerRequest{
+		AskID: askID,
+		Answers: map[string]protocol.QuestionAnswer{
+			"q1": {SelectedIDs: []string{"opt-1"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitAnswer: %v", err)
+	}
+	if ansResp.Question.Status != protocol.QuestionSubmitted || ansResp.Session.Status != protocol.StatusRunning {
+		t.Fatalf("unexpected SubmitAnswer result: %+v", ansResp)
+	}
+	sm.mu.Lock()
+	gotKeys := append([]string(nil), sm.sentKeys...)
+	gotText := append([]string(nil), sm.sentText...)
+	sm.mu.Unlock()
+	if len(gotKeys) == 0 || !strings.Contains(strings.Join(gotKeys, ","), "Escape") {
+		t.Fatalf("expected Escape sent to dismiss ask_question TUI, got keys=%v", gotKeys)
+	}
+	if len(gotText) == 0 || !strings.Contains(gotText[len(gotText)-1], "渲染完美") {
+		t.Fatalf("expected structured answer containing '渲染完美' sent to pane, got text=%v", gotText)
+	}
+	tl, err := h.Timeline(ctx, sid, "", 20)
+	if err != nil {
+		t.Fatalf("Timeline: %v", err)
+	}
+	foundSubmitted := false
+	for _, it := range tl.Items {
+		if it.Type == protocol.TimelineQuestion && it.Question != nil && it.Question.AskID == askID {
+			if it.Question.Status != protocol.QuestionSubmitted {
+				t.Fatalf("expected timeline question refreshed to submitted, got %s", it.Question.Status)
+			}
+			foundSubmitted = true
+		}
+	}
+	if !foundSubmitted {
+		t.Fatalf("expected submitted question in timeline: %+v", tl.Items)
+	}
+
+	// 3. Second question answered in terminal -> tool_result auto-resolves to QuestionResolvedTerminal.
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "question", Text: "第二题", Questions: qs}})
+	boot, _ = h.Bootstrap(ctx)
+	if len(boot.PendingQuestions) != 1 {
+		t.Fatalf("expected 1 pending question for round 2, got %+v", boot.PendingQuestions)
+	}
+	askID2 := boot.PendingQuestions[0].AskID
+	h.HandleChatEntries(ctx, sid, []provider.ChatEntry{{Role: "tool_result", Text: "A1: 渲染完美"}})
+
+	boot, _ = h.Bootstrap(ctx)
+	if len(boot.PendingQuestions) != 0 {
+		t.Fatalf("expected 0 pending questions after terminal tool_result, got %+v", boot.PendingQuestions)
+	}
+	q2, err := st.GetQuestion(ctx, askID2)
+	if err != nil || q2.Status != protocol.QuestionResolvedTerminal {
+		t.Fatalf("expected q2 status=resolved_terminal, got %+v err=%v", q2, err)
+	}
+	tl2, _ := h.Timeline(ctx, sid, "", 20)
+	foundResolved := false
+	for _, it := range tl2.Items {
+		if it.Type == protocol.TimelineQuestion && it.Question != nil && it.Question.AskID == askID2 && it.Question.Status == protocol.QuestionResolvedTerminal {
+			foundResolved = true
+		}
+	}
+	if !foundResolved {
+		t.Fatalf("expected timeline q2 refreshed to resolved_terminal")
+	}
+}

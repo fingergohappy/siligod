@@ -657,6 +657,24 @@ func (h *Hub) Timeline(ctx context.Context, sessionID, beforeID string, limit in
 	if err != nil {
 		return protocol.TimelineResponse{}, err
 	}
+	for i := range items {
+		switch items[i].Type {
+		case protocol.TimelineQuestion:
+			if items[i].Question != nil && items[i].Question.AskID != "" {
+				if latest, qerr := h.store.GetQuestion(ctx, items[i].Question.AskID); qerr == nil {
+					cp := latest
+					items[i].Question = &cp
+				}
+			}
+		case protocol.TimelineApproval:
+			if items[i].Approval != nil && items[i].Approval.PermID != "" {
+				if latest, aerr := h.store.GetApproval(ctx, items[i].Approval.PermID); aerr == nil {
+					cp := latest
+					items[i].Approval = &cp
+				}
+			}
+		}
+	}
 	return protocol.TimelineResponse{
 		SessionID: sessionID,
 		Items:     items,
@@ -1467,6 +1485,22 @@ func (h *Hub) SubmitAnswer(ctx context.Context, sessionID string, req protocol.A
 			keys[i] = "Escape"
 		}
 		_ = h.injectLiveKeys(ctx, sess, keys, "")
+	} else if h.hasLiveTarget() && sess.PaneID != "" {
+		if answerText := formatQuestionAnswerText(q, req.Answers); answerText != "" {
+			escCount := 1
+			if prov := h.getProvider(sess.Provider); prov != nil {
+				escCount = prov.DismissQuestionEscCount(len(q.Questions))
+			}
+			for i := 0; i < escCount; i++ {
+				_ = h.injectLiveKeys(ctx, sess, []string{"Escape"}, "")
+				if i+1 < escCount {
+					time.Sleep(120 * time.Millisecond)
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
+			_ = h.injectLivePrompt(ctx, sess, answerText, protocol.DeliveryAuto)
+			h.recordInjectedEcho(sess.ID, answerText)
+		}
 	}
 
 	ts := nowUTC()
@@ -1480,6 +1514,7 @@ func (h *Hub) SubmitAnswer(ctx context.Context, sessionID string, req protocol.A
 		q.Answers = req.Answers
 		sess.Status = protocol.StatusRunning
 		sess.Preview = "已提交方案选择，继续执行中"
+		h.resetIdleScreenStreak(sess.ID)
 	}
 	sess.UnreadCount = 0
 	sess.UpdatedAt = ts
@@ -1496,6 +1531,74 @@ func (h *Hub) SubmitAnswer(ctx context.Context, sessionID string, req protocol.A
 	_, err = h.emit(ctx, protocol.EventSessionUpsert, sess.ID, map[string]any{"session": sess})
 	h.updateLiveActivityAsync(ctx, sess, sess.Preview, "")
 	return protocol.AnswerResponse{Question: q, Session: sess}, err
+}
+
+func formatQuestionAnswerText(q protocol.PendingQuestion, answers map[string]protocol.QuestionAnswer) string {
+	if len(answers) == 0 {
+		return ""
+	}
+	flatten := func(s string) string {
+		s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"))
+		lines := strings.Split(s, "\n")
+		out := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if t := strings.TrimSpace(l); t != "" {
+				out = append(out, t)
+			}
+		}
+		return strings.Join(out, "；")
+	}
+
+	parts := make([]string, 0, len(q.Questions))
+	onlyCustom := make([]string, 0, len(q.Questions))
+	for i, pq := range q.Questions {
+		ans, ok := answers[pq.ID]
+		if !ok {
+			continue
+		}
+		optMap := make(map[string]string, len(pq.Options))
+		for _, o := range pq.Options {
+			optMap[o.ID] = o.Label
+		}
+		chosen := make([]string, 0, len(ans.SelectedIDs))
+		for _, id := range ans.SelectedIDs {
+			if lbl, found := optMap[id]; found && strings.TrimSpace(lbl) != "" {
+				chosen = append(chosen, strings.TrimSpace(lbl))
+			} else if strings.TrimSpace(id) != "" {
+				chosen = append(chosen, strings.TrimSpace(id))
+			}
+		}
+		custom := flatten(ans.CustomText)
+		switch {
+		case len(chosen) > 0 && custom != "":
+			parts = append(parts, fmt.Sprintf("%d) %s → %s（补充：%s）", i+1, pq.Question, strings.Join(chosen, "、"), custom))
+		case len(chosen) > 0:
+			parts = append(parts, fmt.Sprintf("%d) %s → %s", i+1, pq.Question, strings.Join(chosen, "、")))
+		case custom != "":
+			onlyCustom = append(onlyCustom, custom)
+			parts = append(parts, fmt.Sprintf("%d) %s → %s", i+1, pq.Question, custom))
+		}
+	}
+	if len(parts) == 0 {
+		// Fallback for answers keyed outside q.Questions.
+		for _, ans := range answers {
+			if c := flatten(ans.CustomText); c != "" {
+				onlyCustom = append(onlyCustom, c)
+			} else if len(ans.SelectedIDs) > 0 {
+				parts = append(parts, strings.Join(ans.SelectedIDs, "、"))
+			}
+		}
+	}
+	if len(parts) == 0 && len(onlyCustom) > 0 {
+		return "关于刚才的问题，我的回答：" + strings.Join(onlyCustom, "；")
+	}
+	if len(parts) == 1 && len(onlyCustom) == 1 && len(q.Questions) == 1 {
+		return "关于刚才的问题，我的回答：" + onlyCustom[0]
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "关于刚才的问题，我的选择：" + strings.Join(parts, "；")
 }
 
 // GetModels returns the model catalog and current context/quota state for a session.

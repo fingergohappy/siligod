@@ -87,3 +87,25 @@ func TestAgyFormatInputAltMCutInAndHookInstall(t *testing.T) {
 		t.Fatal("userHook was accidentally removed")
 	}
 }
+
+func TestParseAgyAskQuestionStringifiedJSON(t *testing.T) {
+	line := `{"step_index":2958,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T17:15:29Z","model":"gemini-4-neon-high","tool_calls":[{"name":"ask_question","args":{"questions":"[{\"is_multi_select\":false,\"options\":[\"(Recommended) 渲染完美，按钮清晰好点\",\"能看到选项，但样式还能微调\",\"手机端还没弹出选项卡片\"],\"question\":\"老大，这条 SiliGo 选项卡片在手机端渲染得怎么样？\"}]"}}]}`
+	entries := ParseAgyLines([]string{line}, "")
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 question entry, got %d: %+v", len(entries), entries)
+	}
+	e := entries[0]
+	if e.Role != "question" || len(e.Questions) != 1 {
+		t.Fatalf("expected role=question with 1 question, got %+v", e)
+	}
+	q := e.Questions[0]
+	if q.MultiSelect || q.Question != "老大，这条 SiliGo 选项卡片在手机端渲染得怎么样？" {
+		t.Fatalf("unexpected parsed question: %+v", q)
+	}
+	if len(q.Options) != 3 ||
+		q.Options[0].Label != "(Recommended) 渲染完美，按钮清晰好点" ||
+		q.Options[1].Label != "能看到选项，但样式还能微调" ||
+		q.Options[2].Label != "手机端还没弹出选项卡片" {
+		t.Fatalf("unexpected parsed options: %+v", q.Options)
+	}
+}

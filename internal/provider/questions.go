@@ -14,7 +14,14 @@ func ParseAskQuestions(rawInput any) []protocol.PromptQuestion {
 	if !ok {
 		return nil
 	}
-	rawQs, ok := obj["questions"].([]any)
+	qsVal := ParseMaybeJSON(obj["questions"])
+	rawQs, ok := qsVal.([]any)
+	if !ok {
+		if single, isObj := qsVal.(map[string]any); isObj {
+			rawQs = []any{single}
+			ok = true
+		}
+	}
 	if !ok || len(rawQs) == 0 {
 		return nil
 	}
@@ -32,7 +39,7 @@ func ParseAskQuestions(rawInput any) []protocol.PromptQuestion {
 		if qText == "" {
 			continue
 		}
-		rawOpts, ok := qObj["options"].([]any)
+		rawOpts, ok := ParseMaybeJSON(qObj["options"]).([]any)
 		if !ok || len(rawOpts) == 0 {
 			continue
 		}

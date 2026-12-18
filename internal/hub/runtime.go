@@ -169,6 +169,31 @@ func isIdleShellPane(p mux.PaneInfo, tree []proc.ProcNode) bool {
 	return true
 }
 
+func (h *Hub) hasLiveTarget() bool {
+	h.mu.RLock()
+	ok := h.liveMux != nil || h.cluster != nil
+	h.mu.RUnlock()
+	return ok
+}
+
+func (h *Hub) resolvePendingQuestionsForTerminal(ctx context.Context, sessionID string) {
+	qs, err := h.store.ListPendingQuestions(ctx)
+	if err != nil || len(qs) == 0 {
+		return
+	}
+	ts := nowUTC()
+	for _, q := range qs {
+		if q.SessionID != sessionID || q.Status != protocol.QuestionPending {
+			continue
+		}
+		q.Status = protocol.QuestionResolvedTerminal
+		q.ResolvedAt = &ts
+		if uerr := h.store.UpsertQuestion(ctx, q); uerr == nil {
+			_, _ = h.emit(ctx, protocol.EventQuestionResolved, sessionID, map[string]any{"question": q})
+		}
+	}
+}
+
 func (h *Hub) resetIdleScreenStreak(sessionID string) {
 	h.mu.Lock()
 	delete(h.idleScreenStreak, sessionID)
@@ -1068,6 +1093,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 		switch e.Role {
 		case "user":
 			sawNewTurnActivity = true
+			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			h.resetIdleScreenStreak(sessionID)
 			if h.consumeInjectedEcho(sessionID, e.Text) {
 				sess.Status = protocol.StatusRunning
@@ -1088,6 +1114,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 
 		case "thinking", "tool", "tool_result":
 			sawNewTurnActivity = true
+			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			h.resetIdleScreenStreak(sessionID)
 			itemID := h.nextID("tl")
 			status := "ok"
@@ -1104,6 +1131,7 @@ func (h *Hub) HandleChatEntries(ctx context.Context, sessionID string, entries [
 			sess.Preview = provider.ClipLine(e.Text, 80)
 
 		case "assistant":
+			h.resolvePendingQuestionsForTerminal(ctx, sessionID)
 			isFinal := e.IsFinal == nil || *e.IsFinal
 			item := protocol.TimelineItem{
 				ID:       h.nextID("tl"),
@@ -2179,6 +2207,7 @@ func (h *Hub) ingestNormalizedHook(ctx context.Context, raw map[string]any) (boo
 		h.updateLiveActivityAsync(ctx, sess, norm.Summary, "")
 
 	case provider.HookTurnDone:
+		h.resolvePendingQuestionsForTerminal(ctx, sess.ID)
 		alreadyDrained := false
 		h.queueMu.Lock()
 		if latest, lerr := h.store.GetSession(ctx, sess.ID); lerr == nil {
@@ -2212,6 +2241,7 @@ func (h *Hub) ingestNormalizedHook(ctx context.Context, raw map[string]any) (boo
 		}
 
 	case provider.HookUserPrompt, provider.HookToolUse:
+		h.resolvePendingQuestionsForTerminal(ctx, sess.ID)
 		h.clearAutoDrainGuard(sess.ID)
 		h.resetIdleScreenStreak(sess.ID)
 		sess.Status = protocol.StatusRunning
