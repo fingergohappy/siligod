@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fingergohappy/siligod/internal/cluster"
+	"github.com/fingergohappy/siligod/internal/config"
 	"github.com/fingergohappy/siligod/internal/gitdiff"
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/protocol"
@@ -105,6 +106,7 @@ type Hub struct {
 	notifier        push.Notifier
 	localWatcher    *watcher.Watcher
 	mediaDir        string
+	launchersFile   string
 	liveMeta        map[string]liveSessionMeta
 	historyHydrated map[string]bool
 	historyEmptyAt  map[string]time.Time
@@ -145,6 +147,7 @@ func New(st *store.Store, machineID string) *Hub {
 		termResizeGen:   make(map[string]uint64),
 		termResized:     make(map[string]bool),
 		lastTermSnap:    make(map[string]termSnapStamp),
+		launchersFile:   config.DefaultLaunchersPath(),
 		liveMeta:        make(map[string]liveSessionMeta),
 		historyHydrated: make(map[string]bool),
 		historyEmptyAt:  make(map[string]time.Time),
@@ -573,7 +576,47 @@ func (h *Hub) Bootstrap(ctx context.Context) (protocol.BootstrapResponse, error)
 		BarePanes:        barePanes,
 		PendingApprovals: approvals,
 		PendingQuestions: questions,
+		LaunchPresets:    h.LaunchPresets(),
 	}, nil
+}
+
+// SetLaunchersFile configures the JSON file path used to hot-load custom agent launch presets.
+func (h *Hub) SetLaunchersFile(path string) {
+	h.mu.Lock()
+	h.launchersFile = strings.TrimSpace(path)
+	h.mu.Unlock()
+}
+
+// LaunchPresets dynamically loads the current agent launch presets (hot-reloaded on each call).
+func (h *Hub) LaunchPresets() []protocol.LaunchPreset {
+	h.mu.RLock()
+	path := h.launchersFile
+	h.mu.RUnlock()
+	return config.LoadLaunchPresets(path)
+}
+
+func (h *Hub) findLaunchPreset(presetID, machineID string) (protocol.LaunchPreset, bool) {
+	id := strings.TrimSpace(presetID)
+	if id == "" {
+		return protocol.LaunchPreset{}, false
+	}
+	var fallback *protocol.LaunchPreset
+	for _, p := range h.LaunchPresets() {
+		if p.ID != id {
+			continue
+		}
+		if p.MachineID != "" && p.MachineID == machineID {
+			return p, true
+		}
+		if p.MachineID == "" && fallback == nil {
+			cp := p
+			fallback = &cp
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return protocol.LaunchPreset{}, false
 }
 
 // EventsSince returns persisted events strictly after afterSeq.
@@ -619,12 +662,28 @@ func (h *Hub) Timeline(ctx context.Context, sessionID, beforeID string, limit in
 
 // CreateSession launches (or registers in M1) a new coding agent session.
 func (h *Hub) CreateSession(ctx context.Context, req protocol.CreateSessionRequest) (protocol.AgentSession, error) {
-	if !protocol.ValidProvider(req.Provider) {
-		return protocol.AgentSession{}, fmt.Errorf("%w: unsupported provider %q", ErrBadRequest, req.Provider)
-	}
 	machineID := strings.TrimSpace(req.MachineID)
 	if machineID == "" {
 		machineID = h.machineID
+	}
+
+	var matchedPreset protocol.LaunchPreset
+	hasPreset := false
+	if strings.TrimSpace(req.LaunchPresetID) != "" {
+		matchedPreset, hasPreset = h.findLaunchPreset(req.LaunchPresetID, machineID)
+		if hasPreset && req.Provider == "" {
+			req.Provider = matchedPreset.Provider
+		}
+	}
+	if !protocol.ValidProvider(req.Provider) {
+		return protocol.AgentSession{}, fmt.Errorf("%w: unsupported provider %q", ErrBadRequest, req.Provider)
+	}
+	launchCmd := strings.TrimSpace(req.Command)
+	if launchCmd == "" && hasPreset {
+		launchCmd = strings.TrimSpace(matchedPreset.Command)
+	}
+	if launchCmd == "" {
+		launchCmd = providerLaunchCmd(req.Provider)
 	}
 	paneID := strings.TrimSpace(req.PaneID)
 	cwd := strings.TrimSpace(req.Cwd)
@@ -682,7 +741,7 @@ func (h *Hub) CreateSession(ctx context.Context, req protocol.CreateSessionReque
 		preview = strings.TrimSpace(req.InitialPrompt)
 	}
 	paneCoord := bareCoord
-	if createdPane, err := h.launchLiveAgentPane(ctx, machineID, req.Provider, cwd, paneID, title); err != nil {
+	if createdPane, err := h.launchLiveAgentPane(ctx, machineID, req.Provider, cwd, paneID, launchCmd); err != nil {
 		return protocol.AgentSession{}, err
 	} else if createdPane != nil {
 		paneID = createdPane.ID

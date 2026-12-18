@@ -30,6 +30,7 @@ type HubConfig struct {
 	APNsBundleID   string
 	PushRelayURL   string
 	PushRelayToken string
+	LaunchersFile  string
 }
 
 // NodeConfig holds runtime configuration for `siligod node`.
@@ -94,6 +95,7 @@ func LoadHubFromEnv() HubConfig {
 		APNsBundleID:   strings.TrimSpace(os.Getenv("SILIGOD_APNS_BUNDLE_ID")),
 		PushRelayURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_URL")), "/"),
 		PushRelayToken: strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_TOKEN")),
+		LaunchersFile:  DefaultLaunchersPath(),
 	}
 }
 

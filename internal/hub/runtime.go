@@ -1468,7 +1468,7 @@ func providerLaunchCmd(p protocol.ProviderID) string {
 	}
 }
 
-func (h *Hub) launchLiveAgentPane(ctx context.Context, machineID string, prov protocol.ProviderID, cwd, existingPaneID, title string) (*mux.PaneInfo, error) {
+func (h *Hub) launchLiveAgentPane(ctx context.Context, machineID string, prov protocol.ProviderID, cwd, existingPaneID, launchCmd string) (*mux.PaneInfo, error) {
 	h.mu.RLock()
 	m := h.liveMux
 	cl := h.cluster
@@ -1477,7 +1477,10 @@ func (h *Hub) launchLiveAgentPane(ctx context.Context, machineID string, prov pr
 		return nil, nil
 	}
 
-	cmd := providerLaunchCmd(prov)
+	cmd := strings.TrimSpace(launchCmd)
+	if cmd == "" {
+		cmd = providerLaunchCmd(prov)
+	}
 	if h.isLocalMachine(machineID) {
 		if m == nil {
 			return nil, nil
@@ -1490,7 +1493,7 @@ func (h *Hub) launchLiveAgentPane(ctx context.Context, machineID string, prov pr
 		}
 		pane, err := m.CreatePane(ctx, mux.CreatePaneOpts{
 			Session:    "siligod",
-			WindowName: sanitizeWinName(title, string(prov)),
+			WindowName: "",
 			Cwd:        cwd,
 			Command:    cmd,
 		})
@@ -1518,7 +1521,7 @@ func (h *Hub) launchLiveAgentPane(ctx context.Context, machineID string, prov pr
 	var res cluster.CreatePaneResult
 	if err := cl.CallRPC(ctx, machineID, "createPane", cluster.CreatePaneParams{
 		Session:    "siligod",
-		WindowName: sanitizeWinName(title, string(prov)),
+		WindowName: "",
 		Cwd:        cwd,
 		Command:    cmd,
 	}, &res); err != nil {

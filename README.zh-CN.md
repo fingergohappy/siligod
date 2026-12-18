@@ -255,6 +255,21 @@ tailscale ip -4
 | `SILIGOD_EVENT_RETENTION` | — | `10000` | 增量回放保留的最近事件条数 |
 | `SILIGOD_HUB_URL` | `--hub`（`node`） | `""` | Hub WebSocket 地址（`ws://` 或 `wss://.../ws/node`） |
 | `SILIGOD_NODE_ID` | `--id`（`node`） | 本机主机名 | 远端节点标识 |
+| `SILIGOD_LAUNCHERS_FILE` | `--launchers-file` | `~/.config/siligod/launchers.json` | 自定义 Agent 启动预设 JSON 文件（热加载免重启） |
+
+### 自定义 Agent 启动预设（`launchers.json`）
+
+如果你在终端配置了多个启动别名或账号（如 `cl`、`cl-work`、`co`），可创建 `~/.config/siligod/launchers.json`（修改后实时生效，无需重启 `siligod`）：
+
+```json
+[
+  { "id": "agy", "label": "Antigravity", "provider": "agy", "command": "agy" },
+  { "id": "cl", "label": "Claude", "provider": "claude", "command": "cl", "description": "默认账号" },
+  { "id": "cl-work", "label": "Claude Work", "provider": "claude", "command": "cl-work", "description": "工作账号" },
+  { "id": "co", "label": "Codex", "provider": "codex", "command": "co" },
+  { "id": "pi", "label": "Pi", "provider": "pi", "command": "pi" }
+]
+```
 
 ---
 

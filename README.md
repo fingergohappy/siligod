@@ -255,6 +255,21 @@ All Hub and Node settings can be configured via environment variables (`~/.confi
 | `SILIGOD_EVENT_RETENTION` | — | `10000` | Number of monotonic events retained for incremental WS replay |
 | `SILIGOD_HUB_URL` | `--hub` (`node`) | `""` | Hub WebSocket URL (`ws://` or `wss://.../ws/node`) |
 | `SILIGOD_NODE_ID` | `--id` (`node`) | Local hostname | Remote node identifier |
+| `SILIGOD_LAUNCHERS_FILE` | `--launchers-file` | `~/.config/siligod/launchers.json` | Custom agent launch presets JSON file (hot-reloaded) |
+
+### Custom Agent Launch Presets (`launchers.json`)
+
+If you use shell aliases or multiple accounts (e.g. `cl`, `cl-work`, `co`), create `~/.config/siligod/launchers.json` (changes hot-reload immediately without restarting `siligod`):
+
+```json
+[
+  { "id": "agy", "label": "Antigravity", "provider": "agy", "command": "agy" },
+  { "id": "cl", "label": "Claude", "provider": "claude", "command": "cl", "description": "Default account" },
+  { "id": "cl-work", "label": "Claude Work", "provider": "claude", "command": "cl-work", "description": "Work profile" },
+  { "id": "co", "label": "Codex", "provider": "codex", "command": "co" },
+  { "id": "pi", "label": "Pi", "provider": "pi", "command": "pi" }
+]
+```
 
 ---
 

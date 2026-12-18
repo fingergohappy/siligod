@@ -115,6 +115,7 @@ func runHub(args []string) error {
 	fs.StringVar(&cfg.TLSKeyFile, "tls-key", cfg.TLSKeyFile, "TLS private key PEM file")
 	fs.StringVar(&cfg.PublicURL, "public-url", cfg.PublicURL, "Public or Tailscale URL for pairing QR URI")
 	fs.StringVar(&cfg.MachineID, "machine-id", cfg.MachineID, "Hub machine identifier")
+	fs.StringVar(&cfg.LaunchersFile, "launchers-file", cfg.LaunchersFile, "Path to custom agent launch presets JSON file")
 	fs.BoolVar(&cfg.DemoMode, "demo", cfg.DemoMode, "Seed demo machines, sessions, approvals, questions, and diffs")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -133,6 +134,7 @@ func runHub(args []string) error {
 	defer st.Close()
 
 	h := hub.New(st, cfg.MachineID)
+	h.SetLaunchersFile(cfg.LaunchersFile)
 
 	// Configure optional push notifiers (direct APNs, official Push Relay, Bark fallback).
 	var pushBackends []push.Notifier

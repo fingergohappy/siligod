@@ -405,6 +405,16 @@ type HealthResponse struct {
 	LatestSeq       int64  `json:"latestSeq"`
 }
 
+// LaunchPreset describes a user-configurable agent launch command exposed to clients.
+type LaunchPreset struct {
+	ID          string     `json:"id"`
+	Label       string     `json:"label"`
+	Provider    ProviderID `json:"provider"`
+	Command     string     `json:"command"`
+	Description string     `json:"description,omitempty"`
+	MachineID   string     `json:"machineId,omitempty"`
+}
+
 type BootstrapResponse struct {
 	ProtocolVersion  int               `json:"protocolVersion"`
 	LatestSeq        int64             `json:"latestSeq"`
@@ -414,6 +424,7 @@ type BootstrapResponse struct {
 	BarePanes        []BarePane        `json:"barePanes"`
 	PendingApprovals []PendingApproval `json:"pendingApprovals"`
 	PendingQuestions []PendingQuestion `json:"pendingQuestions"`
+	LaunchPresets    []LaunchPreset    `json:"launchPresets,omitempty"`
 }
 
 type EventsResponse struct {
@@ -431,12 +442,14 @@ type TimelineResponse struct {
 }
 
 type CreateSessionRequest struct {
-	MachineID     string     `json:"machineId"`
-	Provider      ProviderID `json:"provider"`
-	Cwd           string     `json:"cwd"`
-	PaneID        string     `json:"paneId,omitempty"`
-	InitialPrompt string     `json:"initialPrompt,omitempty"`
-	Title         string     `json:"title,omitempty"`
+	MachineID      string     `json:"machineId"`
+	Provider       ProviderID `json:"provider"`
+	Cwd            string     `json:"cwd"`
+	PaneID         string     `json:"paneId,omitempty"`
+	InitialPrompt  string     `json:"initialPrompt,omitempty"`
+	Title          string     `json:"title,omitempty"`
+	LaunchPresetID string     `json:"launchPresetId,omitempty"`
+	Command        string     `json:"command,omitempty"`
 }
 
 type SessionResponse struct {

@@ -1419,3 +1419,88 @@ func TestPiLazyFlushFirstTurnUnlocksQueueAutoDrain(t *testing.T) {
 		t.Fatalf("expected bb injected with standard Enter, got sentText=%v opts=%+v", sm.sentText, sm.sentOpts)
 	}
 }
+
+func TestLaunchPresetsBootstrapAndCreateSession(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "launch-presets.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	launchersPath := filepath.Join(tmp, "launchers.json")
+	raw := `[
+		{"id":"agy","label":"Antigravity","provider":"agy","command":"agy"},
+		{"id":"cl","label":"Claude","provider":"claude","command":"cl"},
+		{"id":"cl-team","label":"Claude Team","provider":"claude","command":"cl-team"},
+		{"id":"co","label":"Codex","provider":"codex","command":"co"}
+	]`
+	if err := os.WriteFile(launchersPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write launchers.json: %v", err)
+	}
+
+	h := New(st, "fedora")
+	h.SetLaunchersFile(launchersPath)
+	sm := &spyMux{}
+	h.SetMux(sm)
+	h.SetProviders(builtins.DefaultRegistry())
+
+	boot, err := h.Bootstrap(ctx)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if len(boot.LaunchPresets) != 4 || boot.LaunchPresets[2].ID != "cl-team" || boot.LaunchPresets[2].Command != "cl-team" {
+		t.Fatalf("unexpected bootstrap launchPresets: %+v", boot.LaunchPresets)
+	}
+
+	// 1. Launch via preset into an existing bare pane -> injects preset command "cl-team".
+	if _, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID:      "fedora",
+		Provider:       protocol.ProviderClaude,
+		PaneID:         "%42",
+		Cwd:            "/tmp/app",
+		LaunchPresetID: "cl-team",
+	}); err != nil {
+		t.Fatalf("CreateSession bare pane preset: %v", err)
+	}
+	sm.mu.Lock()
+	if len(sm.sentText) != 1 || sm.sentText[0] != "%42:cl-team" {
+		sm.mu.Unlock()
+		t.Fatalf("expected preset command cl-team sent to %%42, got %v", sm.sentText)
+	}
+	sm.mu.Unlock()
+
+	// 2. Launch via preset into a brand-new pane -> preserves empty WindowName (tmux automatic-rename).
+	if _, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID:      "fedora",
+		Cwd:            "/tmp/app",
+		LaunchPresetID: "co",
+	}); err != nil {
+		t.Fatalf("CreateSession new pane preset: %v", err)
+	}
+	sm.mu.Lock()
+	if len(sm.panes) != 1 || sm.panes[0].ForegroundCmd != "co" || sm.panes[0].WindowName != "" {
+		sm.mu.Unlock()
+		t.Fatalf("expected new pane with cmd=co and empty WindowName, got %+v", sm.panes)
+	}
+	sm.mu.Unlock()
+
+	// 3. Explicit Command overrides preset command.
+	if _, err := h.CreateSession(ctx, protocol.CreateSessionRequest{
+		MachineID:      "fedora",
+		Provider:       protocol.ProviderClaude,
+		PaneID:         "%43",
+		Cwd:            "/tmp/app",
+		LaunchPresetID: "cl-team",
+		Command:        "cl --resume",
+	}); err != nil {
+		t.Fatalf("CreateSession explicit command: %v", err)
+	}
+	sm.mu.Lock()
+	if len(sm.sentText) != 2 || sm.sentText[1] != "%43:cl --resume" {
+		sm.mu.Unlock()
+		t.Fatalf("expected explicit command override 'cl --resume', got %v", sm.sentText)
+	}
+	sm.mu.Unlock()
+}
