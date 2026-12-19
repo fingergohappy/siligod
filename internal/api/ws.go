@@ -31,6 +31,18 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		afterSeq = n
 	}
 
+	// Extract client deviceId and subscribe BEFORE sending HTTP 101 Switching Protocols
+	// so online presence & live event delivery are guaranteed active by the time Dial returns.
+	deviceID := strings.TrimSpace(r.Header.Get("X-SiliGo-Device-ID"))
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.Header.Get("X-Silico-Device-ID"))
+	}
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(r.URL.Query().Get("device_id"))
+	}
+	subID, liveCh, cancelLive := s.hub.SubscribeEventsWithDevice(deviceID)
+	defer cancelLive()
+
 	// Native iOS URLSessionWebSocketTask sends no Origin header; auth is enforced by Bearer Token.
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
@@ -42,19 +54,6 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-
-	// Extract client deviceId for multi-device online presence & per-device APNs filtering.
-	deviceID := strings.TrimSpace(r.Header.Get("X-SiliGo-Device-ID"))
-	if deviceID == "" {
-		deviceID = strings.TrimSpace(r.Header.Get("X-Silico-Device-ID"))
-	}
-	if deviceID == "" {
-		deviceID = strings.TrimSpace(r.URL.Query().Get("device_id"))
-	}
-
-	// Subscribe to live events BEFORE querying persisted replay to eliminate race gaps.
-	subID, liveCh, cancelLive := s.hub.SubscribeEventsWithDevice(deviceID)
-	defer cancelLive()
 
 	// Single outbound channel serialized by one writer goroutine.
 	outCh := make(chan protocol.EventEnvelope, 256)
