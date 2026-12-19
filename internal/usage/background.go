@@ -173,8 +173,11 @@ func DetectScreenBackgroundTasks(screen string, _ string) ScreenBackgroundSnapsh
 			}
 		}
 		if inStrictFooter {
-			for _, m := range bgBareAgentCountRe.FindAllStringSubmatch(line, -1) {
-				n, err := strconv.Atoi(m[1])
+			for _, idx := range bgBareAgentCountRe.FindAllStringSubmatchIndex(line, -1) {
+				if isNonRunningBareAgentMatch(line, idx[0], idx[1]) {
+					continue
+				}
+				n, err := strconv.Atoi(line[idx[2]:idx[3]])
 				if err != nil {
 					continue
 				}
@@ -206,4 +209,43 @@ func DetectScreenBackgroundTasks(screen string, _ string) ScreenBackgroundSnapsh
 		snap.ShellCount = len(snap.ShellLines)
 	}
 	return snap
+}
+
+func isNonRunningBareAgentMatch(line string, start, end int) bool {
+	before := strings.TrimSpace(line[:start])
+	after := strings.TrimSpace(line[end:])
+
+	// Exclude navigation/switcher arrows such as Claude Code v2.1.353's "· ← 3 agents".
+	for _, arrow := range []string{"←", "→", "↔", "<-", "->", "⟵", "⟶"} {
+		if strings.HasSuffix(before, arrow) {
+			return true
+		}
+	}
+
+	// Exclude inline code / quoted examples inside multi-line prompt content.
+	if strings.Contains(before, "`") || strings.Contains(after, "`") {
+		return true
+	}
+
+	// Exclude non-running or historical qualifiers immediately before/after "N agent(s)".
+	beforeFields := strings.Fields(strings.ToLower(before))
+	if len(beforeFields) > 0 {
+		prev := strings.Trim(beforeFields[len(beforeFields)-1], "·|(),:;\"'")
+		switch prev {
+		case "past", "recent", "previous", "total", "of", "stopped", "completed",
+			"finished", "exited", "killed", "idle", "view", "switch", "manage",
+			"show", "open", "from", "no", "all":
+			return true
+		}
+	}
+	afterFields := strings.Fields(strings.ToLower(after))
+	if len(afterFields) > 0 {
+		next := strings.Trim(afterFields[0], "·|(),:;\"'.!?")
+		switch next {
+		case "finished", "completed", "exited", "stopped", "done", "idle",
+			"earlier", "ago", "ended", "terminated", "failed":
+			return true
+		}
+	}
+	return false
 }

@@ -84,10 +84,51 @@ Orchestrator (Neon) │ ctx ███░░░░░ 34% (353k/1M) │ 5h ██
 		}
 	})
 
+	t.Run("claude nav arrow agents footer does not false-positive", func(t *testing.T) {
+		screen := `
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ~/code/mycode/ibnk/ibnk-api | testing ?1 | Opus 5.5/high | ctx 47% | 5h 95%/3h2m
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 3 agents
+`
+		got := DetectScreenBackgroundTasks(screen, "claude")
+		if !got.HasScreen || !got.HasPromptChrome {
+			t.Fatalf("expected HasScreen & HasPromptChrome true, got %+v", got)
+		}
+		if got.SubagentCount != 0 || got.ShellCount != 0 || got.TotalCount != 0 {
+			t.Fatalf("expected 0 counts for '← 3 agents' navigation hint, got %+v", got)
+		}
+	})
+
+	t.Run("quoted and historical agent counts do not false-positive", func(t *testing.T) {
+		screen := stringsJoinLines(
+			"❯ ",
+			"────────────────────────────────────────────────",
+			"  `⏵⏵ bypass permissions on · ← 3 agents`",
+			"  past 2 agents finished earlier · ctx 20%",
+		)
+		got := DetectScreenBackgroundTasks(screen, "agy")
+		if got.SubagentCount != 0 || got.ShellCount != 0 || got.TotalCount != 0 {
+			t.Fatalf("expected 0 counts for quoted/historical agent mentions, got %+v", got)
+		}
+	})
+
 	t.Run("empty screen", func(t *testing.T) {
 		got := DetectScreenBackgroundTasks("   \n\t ", "agy")
 		if got.HasScreen {
 			t.Fatalf("expected HasScreen=false for blank screen, got %+v", got)
 		}
 	})
+}
+
+func stringsJoinLines(lines ...string) string {
+	out := ""
+	for i, l := range lines {
+		if i > 0 {
+			out += "\n"
+		}
+		out += l
+	}
+	return out
 }
