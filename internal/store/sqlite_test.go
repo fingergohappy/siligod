@@ -33,6 +33,11 @@ func TestSQLiteWALMonotonicAndResync(t *testing.T) {
 	if err != nil || len(evs) != 0 || latest != 0 || minRet != 0 || hasMore || resync {
 		t.Fatalf("unexpected empty EventsSince: len=%d latest=%d min=%d hasMore=%v resync=%v err=%v", len(evs), latest, minRet, hasMore, resync, err)
 	}
+	// Stale after_seq against an empty/rebuilt event log must trigger resyncRequired.
+	evs, latest, minRet, hasMore, resync, err = st.EventsSince(ctx, 42, 10)
+	if err != nil || !resync || len(evs) != 0 || latest != 0 || minRet != 0 || hasMore {
+		t.Fatalf("expected resyncRequired=true on empty DB with after_seq=42, got resync=%v len=%d latest=%d min=%d err=%v", resync, len(evs), latest, minRet, err)
+	}
 
 	// Append 10 events and verify monotonic seq.
 	for i := 1; i <= 10; i++ {
@@ -97,6 +102,15 @@ func TestSQLiteWALMonotonicAndResync(t *testing.T) {
 	}
 	if resync || hasMore || len(evs) != 5 || evs[0].Seq != 7 || minRet != 7 {
 		t.Fatalf("expected 5 events starting at 7 without resync, got resync=%v len=%d", resync, len(evs))
+	}
+
+	// after_seq > latestSeq (e.g. Hub DB reset/recreated with lower seq) -> resyncRequired = true.
+	evs, latest, minRet, _, resync, err = st.EventsSince(ctx, 999, 10)
+	if err != nil {
+		t.Fatalf("EventsSince ahead after_seq: %v", err)
+	}
+	if !resync || len(evs) != 0 || latest != 11 || minRet != 7 {
+		t.Fatalf("expected resyncRequired=true for after_seq=999 > latest=11, got resync=%v len=%d latest=%d min=%d", resync, len(evs), latest, minRet)
 	}
 }
 

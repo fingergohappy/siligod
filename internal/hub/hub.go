@@ -540,6 +540,38 @@ func (h *Hub) Bootstrap(ctx context.Context) (protocol.BootstrapResponse, error)
 		return protocol.BootstrapResponse{}, err
 	}
 
+	h.mu.RLock()
+	cl := h.cluster
+	h.mu.RUnlock()
+
+	if cl != nil {
+		visible := make([]protocol.AgentSession, 0, len(sessions))
+		visibleIDs := make(map[string]struct{}, len(sessions))
+		for _, s := range sessions {
+			if h.isLocalMachine(s.MachineID) || cl.IsOnline(s.MachineID) {
+				visible = append(visible, s)
+				visibleIDs[s.ID] = struct{}{}
+			}
+		}
+		sessions = visible
+
+		filteredApprovals := make([]protocol.PendingApproval, 0, len(approvals))
+		for _, a := range approvals {
+			if _, ok := visibleIDs[a.SessionID]; ok {
+				filteredApprovals = append(filteredApprovals, a)
+			}
+		}
+		approvals = filteredApprovals
+
+		filteredQuestions := make([]protocol.PendingQuestion, 0, len(questions))
+		for _, q := range questions {
+			if _, ok := visibleIDs[q.SessionID]; ok {
+				filteredQuestions = append(filteredQuestions, q)
+			}
+		}
+		questions = filteredQuestions
+	}
+
 	counts := make(map[string]int)
 	for _, s := range sessions {
 		counts[s.MachineID]++
@@ -551,9 +583,11 @@ func (h *Hub) Bootstrap(ctx context.Context) (protocol.BootstrapResponse, error)
 		m.SessionCount = counts[m.ID]
 		machinesMap[k] = m
 	}
-	cl := h.cluster
 	barePanes := make([]protocol.BarePane, 0, len(h.barePanes))
 	for _, bp := range h.barePanes {
+		if cl != nil && !h.isLocalMachine(bp.MachineID) && !cl.IsOnline(bp.MachineID) {
+			continue
+		}
 		barePanes = append(barePanes, bp)
 	}
 	h.mu.RUnlock()

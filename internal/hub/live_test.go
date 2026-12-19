@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fingergohappy/siligod/internal/cluster"
 	"github.com/fingergohappy/siligod/internal/config"
 	"github.com/fingergohappy/siligod/internal/mux"
 	"github.com/fingergohappy/siligod/internal/proc"
@@ -2278,5 +2279,142 @@ func TestBackgroundTasksLiveUpsertAndTUICalibration(t *testing.T) {
 	}
 	if len(upserts[0].BackgroundTasks) != 1 || upserts[0].BackgroundTasks[0].ID != "conv-1/task-1" {
 		t.Fatalf("expected only finished transcript task remaining, got %+v", upserts[0].BackgroundTasks)
+	}
+}
+
+func TestBootstrapFiltersOfflineRemoteNodeSessions(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	bridge := cluster.NewHubBridge("secret")
+	defer bridge.Close()
+	h.SetCluster(bridge)
+
+	// Persist one local session and one stale session from an offline remote node "mbp".
+	localSess := protocol.AgentSession{
+		ID:        "sess-fedora-1",
+		Title:     "local",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%1",
+		Status:    protocol.StatusIdle,
+		UpdatedAt: nowUTC(),
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	remoteSess := protocol.AgentSession{
+		ID:        "sess-mbp-575",
+		Title:     "stale-remote",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "mbp",
+		PaneID:    "%575",
+		Status:    protocol.StatusIdle,
+		UpdatedAt: nowUTC(),
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, localSess); err != nil {
+		t.Fatalf("upsert local: %v", err)
+	}
+	if err := st.UpsertSession(ctx, remoteSess); err != nil {
+		t.Fatalf("upsert remote: %v", err)
+	}
+	_ = st.UpsertApproval(ctx, protocol.PendingApproval{
+		PermID:    "perm-stale",
+		SessionID: "sess-mbp-575",
+		Status:    protocol.ApprovalPending,
+		CreatedAt: nowUTC(),
+	})
+	_ = st.UpsertQuestion(ctx, protocol.PendingQuestion{
+		AskID:     "ask-stale",
+		SessionID: "sess-mbp-575",
+		Status:    protocol.QuestionPending,
+		CreatedAt: nowUTC(),
+	})
+	h.mu.Lock()
+	h.barePanes["mbp:%2"] = protocol.BarePane{ID: "mbp:%2", MachineID: "mbp", PaneID: "%2", Proc: "zsh", CanLaunch: true}
+	h.barePanes["fedora:%3"] = protocol.BarePane{ID: "fedora:%3", MachineID: "fedora", PaneID: "%3", Proc: "zsh", CanLaunch: true}
+	h.mu.Unlock()
+
+	boot, err := h.Bootstrap(ctx)
+	if err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if len(boot.Sessions) != 1 || boot.Sessions[0].ID != "sess-fedora-1" {
+		t.Fatalf("expected only local session in bootstrap, got %+v", boot.Sessions)
+	}
+	if len(boot.PendingApprovals) != 0 {
+		t.Fatalf("expected offline remote approval to be filtered, got %+v", boot.PendingApprovals)
+	}
+	if len(boot.PendingQuestions) != 0 {
+		t.Fatalf("expected offline remote question to be filtered, got %+v", boot.PendingQuestions)
+	}
+	if len(boot.BarePanes) != 1 || boot.BarePanes[0].ID != "fedora:%3" {
+		t.Fatalf("expected only local bare pane in bootstrap, got %+v", boot.BarePanes)
+	}
+	// OnNodeDisconnected clears cached bare panes for the disconnected node.
+	h.mu.Lock()
+	h.barePanes["mbp:%9"] = protocol.BarePane{ID: "mbp:%9", MachineID: "mbp", PaneID: "%9", Proc: "zsh", CanLaunch: true}
+	h.mu.Unlock()
+	bridge.OnNodeDisconnected("mbp")
+	h.mu.RLock()
+	_, stillExists := h.barePanes["mbp:%9"]
+	h.mu.RUnlock()
+	if stillExists {
+		t.Fatalf("expected OnNodeDisconnected to clear remote bare panes")
+	}
+}
+
+func TestSyncLocalPanesReapsAllWhenEmpty(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sm := &spyMux{panes: []mux.PaneInfo{}}
+	reg := builtins.DefaultRegistry()
+	h.SetMux(sm)
+	h.SetProviders(reg)
+
+	stale := protocol.AgentSession{
+		ID:        "sess-fedora-9",
+		Title:     "old-session",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%9",
+		Status:    protocol.StatusIdle,
+		UpdatedAt: nowUTC(),
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, stale); err != nil {
+		t.Fatalf("upsert stale: %v", err)
+	}
+
+	_, evCh, cancel := h.SubscribeEvents()
+	defer cancel()
+
+	if err := h.SyncLocalPanes(ctx); err != nil {
+		t.Fatalf("SyncLocalPanes: %v", err)
+	}
+	remaining, err := st.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected stale local session to be reaped when ListPanes is empty, got %+v", remaining)
+	}
+	select {
+	case ev := <-evCh:
+		if ev.Type != protocol.EventSessionRemove || ev.SessionID != "sess-fedora-9" {
+			t.Fatalf("expected session.remove for sess-fedora-9, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for session.remove event")
 	}
 }

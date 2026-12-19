@@ -212,7 +212,13 @@ func (s *Store) EventsSince(ctx context.Context, afterSeq int64, limit int) (
 		return events, 0, 0, false, false, err
 	}
 	if latestSeq == 0 {
+		if afterSeq > 0 {
+			return events, 0, 0, false, true, nil
+		}
 		return events, 0, 0, false, false, nil
+	}
+	if afterSeq > latestSeq {
+		return events, latestSeq, minRetainedSeq, false, true, nil
 	}
 	if minRetainedSeq > 1 && afterSeq > 0 && afterSeq < minRetainedSeq-1 {
 		return events, latestSeq, minRetainedSeq, false, true, nil

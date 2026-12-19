@@ -52,6 +52,15 @@ func (h *Hub) SetCluster(b *cluster.HubBridge) {
 				_ = h.SyncRemoteNode(ctx, info.NodeID)
 			}()
 		}
+		b.OnNodeDisconnected = func(nodeID string) {
+			h.mu.Lock()
+			for k, bp := range h.barePanes {
+				if bp.MachineID == nodeID {
+					delete(h.barePanes, k)
+				}
+			}
+			h.mu.Unlock()
+		}
 		b.OnHook = func(nodeID string, prov protocol.ProviderID, payload map[string]any) {
 			if payload == nil {
 				return
