@@ -276,6 +276,7 @@ func (r *NodeRunner) dialAndServe(parent context.Context) error {
 		Platform:    runtime.GOOS,
 		Arch:        runtime.GOARCH,
 		TailscaleIP: detectTailscaleIP(),
+		BootID:      proc.ReadBootID(),
 	})
 
 	// 50s liveness watchdog breaks half-open TCP sockets after sleep/network switches.

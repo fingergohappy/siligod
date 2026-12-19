@@ -2418,3 +2418,91 @@ func TestSyncLocalPanesReapsAllWhenEmpty(t *testing.T) {
 		t.Fatalf("timed out waiting for session.remove event")
 	}
 }
+
+func TestReconcileMachineBootPurgesStaleSessionsOnReboot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sLocal := protocol.AgentSession{
+		ID:        "sess-fedora-0",
+		Title:     "old-title",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "fedora",
+		PaneID:    "%0",
+		Attached:  true,
+		Pinned:    true,
+		Status:    protocol.StatusIdle,
+		UpdatedAt: nowUTC(),
+		Queue:     []protocol.QueuedPrompt{{ID: "q1", Text: "old queued", CreatedAt: nowUTC()}},
+	}
+	sOther := protocol.AgentSession{
+		ID:        "sess-mini-0",
+		Title:     "mini-live",
+		Provider:  protocol.ProviderAgy,
+		MachineID: "mini",
+		PaneID:    "%0",
+		Status:    protocol.StatusIdle,
+		UpdatedAt: nowUTC(),
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, sLocal); err != nil {
+		t.Fatalf("upsert local: %v", err)
+	}
+	if err := st.UpsertSession(ctx, sOther); err != nil {
+		t.Fatalf("upsert other: %v", err)
+	}
+	h.mu.Lock()
+	h.barePanes["fedora:%1"] = protocol.BarePane{ID: "fedora:%1", MachineID: "fedora", PaneID: "%1", Proc: "zsh", CanLaunch: true}
+	h.barePanes["mini:%1"] = protocol.BarePane{ID: "mini:%1", MachineID: "mini", PaneID: "%1", Proc: "zsh", CanLaunch: true}
+	h.mu.Unlock()
+
+	_, evCh, cancel := h.SubscribeEvents()
+	defer cancel()
+
+	// 1. First boot ID seen (upgrade case): record without deleting existing sessions.
+	h.reconcileMachineBoot(ctx, "fedora", "boot-old")
+	if got, err := st.GetMeta(ctx, "boot_id:fedora"); err != nil || got != "boot-old" {
+		t.Fatalf("expected boot_id:fedora=boot-old, got %q err=%v", got, err)
+	}
+	if _, err := st.GetSession(ctx, "sess-fedora-0"); err != nil {
+		t.Fatalf("first boot ID observation must not wipe existing session: %v", err)
+	}
+
+	// 2. Same boot ID: no-op.
+	h.reconcileMachineBoot(ctx, "fedora", "boot-old")
+	if _, err := st.GetSession(ctx, "sess-fedora-0"); err != nil {
+		t.Fatalf("unchanged boot ID must not wipe existing session: %v", err)
+	}
+
+	// 3. Reboot detected (boot-old -> boot-new): purge only fedora sessions & bare panes, emit session.remove.
+	h.reconcileMachineBoot(ctx, "fedora", "boot-new")
+	if _, err := st.GetSession(ctx, "sess-fedora-0"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected sess-fedora-0 to be purged on boot change, got err=%v", err)
+	}
+	if _, err := st.GetSession(ctx, "sess-mini-0"); err != nil {
+		t.Fatalf("expected other machine session sess-mini-0 to remain intact, got err=%v", err)
+	}
+	h.mu.RLock()
+	_, hasFedoraBare := h.barePanes["fedora:%1"]
+	_, hasMiniBare := h.barePanes["mini:%1"]
+	h.mu.RUnlock()
+	if hasFedoraBare || !hasMiniBare {
+		t.Fatalf("expected only fedora bare pane cleared, got fedora=%v mini=%v", hasFedoraBare, hasMiniBare)
+	}
+	if got, err := st.GetMeta(ctx, "boot_id:fedora"); err != nil || got != "boot-new" {
+		t.Fatalf("expected boot_id:fedora updated to boot-new, got %q err=%v", got, err)
+	}
+	select {
+	case ev := <-evCh:
+		if ev.Type != protocol.EventSessionRemove || ev.SessionID != "sess-fedora-0" {
+			t.Fatalf("expected session.remove for sess-fedora-0, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for session.remove on reboot")
+	}
+}

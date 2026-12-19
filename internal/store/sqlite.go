@@ -138,6 +138,10 @@ func (s *Store) migrate() error {
 			created_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_media_session ON media(session_id);`,
+		`CREATE TABLE IF NOT EXISTS meta (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -803,4 +807,24 @@ func (s *Store) GetMedia(ctx context.Context, mediaID string) (protocol.Attachme
 		return protocol.Attachment{}, "", "", err
 	}
 	return att, storagePath, sessionID, nil
+}
+
+// GetMeta retrieves a persisted key-value metadata string, returning ("", nil) when absent.
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return val, err
+}
+
+// SetMeta inserts or updates a persisted key-value metadata string.
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO meta (key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		key, value,
+	)
+	return err
 }

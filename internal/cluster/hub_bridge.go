@@ -33,6 +33,7 @@ type NodeInfo struct {
 	Platform    string
 	Arch        string
 	TailscaleIP string
+	BootID      string
 	Online      bool
 	ConnectedAt time.Time
 }
@@ -284,6 +285,9 @@ func (b *HubBridge) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			if frame.TailscaleIP != "" {
 				ki.TailscaleIP = frame.TailscaleIP
 			}
+			if frame.BootID != "" {
+				ki.BootID = frame.BootID
+			}
 			ki.Online = true
 			b.knownInfo[nodeID] = ki
 			fire := !cn.notifiedConnected
@@ -477,6 +481,13 @@ func (b *HubBridge) IsOnline(nodeID string) bool {
 	defer b.mu.RUnlock()
 	_, ok := b.nodes[SanitizeNodeName(nodeID)]
 	return ok
+}
+
+// NodeBootID returns the most recent boot ID reported by nodeID in its hello frame.
+func (b *HubBridge) NodeBootID(nodeID string) string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.knownInfo[SanitizeNodeName(nodeID)].BootID
 }
 
 func randomRPCID() string {

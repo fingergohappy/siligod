@@ -6,10 +6,44 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	bootIDOnce        sync.Once
+	bootIDVal         string
+	darwinBootSecRe   = regexp.MustCompile(`sec\s*=\s*(\d+)`)
+)
+
+// ReadBootID returns a stable identifier for the current macOS boot derived from kern.boottime.
+// It changes on every OS reboot and is cached for the lifetime of the process.
+func ReadBootID() string {
+	bootIDOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "sysctl", "-n", "kern.boottime").Output()
+		if err != nil {
+			return
+		}
+		bootIDVal = parseDarwinBootTime(string(out))
+	})
+	return bootIDVal
+}
+
+func parseDarwinBootTime(raw string) string {
+	if m := darwinBootSecRe.FindStringSubmatch(raw); len(m) == 2 {
+		return "darwin-" + m[1]
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	return "darwin-" + s
+}
 
 func psArgs() []string {
 	return []string{"-axo", "pid=,ppid=,stat=,tty=,ucomm=,args="}

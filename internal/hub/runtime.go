@@ -256,9 +256,99 @@ func (h *Hub) reconcileScreenActivity(sess *protocol.AgentSession, busy, interru
 	return false, false
 }
 
+// reconcileMachineBoot detects an OS reboot for machineID by comparing currentBootID against
+// the last persisted boot ID in SQLite. On a confirmed reboot, all sessions previously stored for
+// machineID are deleted and session.remove is emitted BEFORE pane discovery runs, preventing newly
+// spawned panes that reuse old tmux pane IDs (%0, %1, ...) from inheriting stale metadata.
+func (h *Hub) reconcileMachineBoot(ctx context.Context, machineID, currentBootID string) {
+	currentBootID = strings.TrimSpace(currentBootID)
+	machineID = strings.TrimSpace(machineID)
+	if currentBootID == "" || machineID == "" {
+		return
+	}
+
+	h.mu.RLock()
+	cached := h.bootIDs[machineID]
+	w := h.localWatcher
+	cl := h.cluster
+	h.mu.RUnlock()
+	if cached == currentBootID {
+		return
+	}
+
+	metaKey := "boot_id:" + machineID
+	stored, err := h.store.GetMeta(ctx, metaKey)
+	if err != nil {
+		return
+	}
+	if stored == currentBootID {
+		h.mu.Lock()
+		h.bootIDs[machineID] = currentBootID
+		h.mu.Unlock()
+		return
+	}
+	if stored == "" {
+		// First boot after upgrading to boot-ID tracking: record without wiping live sessions.
+		if err := h.store.SetMeta(ctx, metaKey, currentBootID); err == nil {
+			h.mu.Lock()
+			h.bootIDs[machineID] = currentBootID
+			h.mu.Unlock()
+		}
+		return
+	}
+
+	// Confirmed OS reboot (stored != currentBootID): purge all stale sessions for this machine.
+	isLocal := h.isLocalMachine(machineID)
+	reaped := 0
+	if allSessions, err := h.store.ListSessions(ctx); err == nil {
+		for _, s := range allSessions {
+			belongs := (isLocal && h.isLocalMachine(s.MachineID)) || (!isLocal && s.MachineID == machineID)
+			if !belongs {
+				continue
+			}
+			_ = h.store.DeleteSession(ctx, s.ID)
+			h.mu.Lock()
+			delete(h.liveMeta, s.ID)
+			delete(h.historyHydrated, s.ID)
+			delete(h.historyEmptyAt, s.ID)
+			delete(h.recentInjected, s.ID)
+			delete(h.liveActivity, s.ID)
+			delete(h.termResized, s.ID)
+			delete(h.idleScreenStreak, s.ID)
+			delete(h.turnDiffs, s.ID)
+			delete(h.bgTrackers, s.ID)
+			delete(h.bgHydrated, s.ID)
+			h.mu.Unlock()
+			h.clearAutoDrainGuard(s.ID)
+			if isLocal && w != nil && s.PaneID != "" {
+				w.Forget(s.PaneID)
+			} else if !isLocal && cl != nil && s.PaneID != "" {
+				cl.ForgetPane(machineID, s.PaneID)
+			}
+			_, _ = h.emit(ctx, protocol.EventSessionRemove, s.ID, map[string]any{"sessionId": s.ID})
+			reaped++
+		}
+	}
+
+	h.mu.Lock()
+	for k, bp := range h.barePanes {
+		if (isLocal && h.isLocalMachine(bp.MachineID)) || (!isLocal && bp.MachineID == machineID) {
+			delete(h.barePanes, k)
+		}
+	}
+	h.bootIDs[machineID] = currentBootID
+	h.mu.Unlock()
+
+	if err := h.store.SetMeta(ctx, metaKey, currentBootID); err == nil {
+		log.Printf("boot_id change detected for machine=%s (old=%s new=%s): purged %d stale sessions", machineID, stored, currentBootID, reaped)
+	}
+}
+
 // SyncLocalPanes discovers local tmux panes, identifies running coding agents and bare shell panes,
 // refreshes ctx%/quota snapshots, reaps dead local panes, and updates the local transcript watcher.
 func (h *Hub) SyncLocalPanes(ctx context.Context) error {
+	h.reconcileMachineBoot(ctx, h.machineID, proc.ReadBootID())
+
 	h.mu.RLock()
 	m := h.liveMux
 	reg := h.registry
@@ -579,6 +669,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 	if cl == nil || !cl.IsOnline(nodeID) {
 		return ErrMachineOffline
 	}
+	h.reconcileMachineBoot(ctx, nodeID, cl.NodeBootID(nodeID))
 
 	var detected []cluster.RemoteDetectedPane
 	if err := cl.CallRPC(ctx, nodeID, "discoverPanes", nil, &detected); err != nil {

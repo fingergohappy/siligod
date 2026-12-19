@@ -120,6 +120,7 @@ type Hub struct {
 	turnDiffs          map[string]*provider.TurnDiffAccumulator
 	bgTrackers         map[string]*provider.BackgroundTaskTracker
 	bgHydrated         map[string]bool
+	bootIDs            map[string]string
 	questionAnswerMode string
 	questionTimings    questionAnswerTimings
 }
@@ -165,6 +166,7 @@ func New(st *store.Store, machineID string) *Hub {
 		turnDiffs:          make(map[string]*provider.TurnDiffAccumulator),
 		bgTrackers:         make(map[string]*provider.BackgroundTaskTracker),
 		bgHydrated:         make(map[string]bool),
+		bootIDs:            make(map[string]string),
 		questionAnswerMode: config.QuestionAnswerModeNative,
 		questionTimings:    defaultQuestionAnswerTimings(),
 	}

@@ -9,7 +9,26 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var (
+	bootIDOnce sync.Once
+	bootIDVal  string
+)
+
+// ReadBootID returns the kernel boot UUID from /proc/sys/kernel/random/boot_id.
+// It changes on every OS reboot and is cached for the lifetime of the process.
+func ReadBootID() string {
+	bootIDOnce.Do(func() {
+		raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			return
+		}
+		bootIDVal = strings.TrimSpace(string(raw))
+	})
+	return bootIDVal
+}
 
 func psArgs() []string {
 	return []string{"-eo", "pid=,ppid=,stat=,tty=,comm=,args="}

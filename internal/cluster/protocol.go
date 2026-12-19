@@ -108,6 +108,7 @@ type NodeToHubFrame struct {
 	Platform    string               `json:"platform,omitempty"`
 	Arch        string               `json:"arch,omitempty"`
 	TailscaleIP string               `json:"tailscaleIP,omitempty"`
+	BootID      string               `json:"bootId,omitempty"`
 	OK          bool                 `json:"ok,omitempty"`
 	Result      json.RawMessage      `json:"result,omitempty"`
 	Error       string               `json:"error,omitempty"`
