@@ -424,3 +424,63 @@ func TestKillPaneReapsStubbornSubtree(t *testing.T) {
 	}
 	t.Fatalf("expected stubborn child PID %d (ignoring SIGHUP+SIGTERM) to be reaped by KillPane", childPID)
 }
+
+func TestLiveRmuxIntegration(t *testing.T) {
+	if _, err := exec.LookPath("rmux"); err != nil {
+		t.Skip("rmux binary not installed")
+	}
+	sock := fmt.Sprintf("siligod-rmux-test-%d", time.Now().UnixNano())
+	drv := NewIsolatedDriverWithBin("rmux", sock)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		_, _, _ = drv.run(context.Background(), 3*time.Second, "kill-server")
+	})
+
+	pane, _, err := drv.CreateSession(ctx, "rmux-demo", "main", "/tmp", "sh", 300)
+	if err != nil {
+		t.Fatalf("rmux CreateSession: %v", err)
+	}
+	if !IsPaneID(pane.ID) {
+		t.Fatalf("unexpected rmux pane ID: %q", pane.ID)
+	}
+
+	panes, err := drv.ListPanes(ctx)
+	if err != nil || len(panes) == 0 {
+		t.Fatalf("rmux ListPanes: panes=%+v err=%v", panes, err)
+	}
+
+	if err := drv.SendText(ctx, pane.ID, "echo RMUX_SILIGOD_CHECK", 50*time.Millisecond); err != nil {
+		t.Fatalf("rmux SendText: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	seen := false
+	for time.Now().Before(deadline) {
+		capText, capErr := drv.CapturePane(ctx, pane.ID, 30, false)
+		if capErr != nil {
+			t.Fatalf("rmux CapturePane: %v", capErr)
+		}
+		if strings.Contains(capText, "RMUX_SILIGOD_CHECK") {
+			seen = true
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !seen {
+		t.Fatalf("did not observe RMUX_SILIGOD_CHECK in rmux CapturePane")
+	}
+
+	if snap, err := drv.CaptureTerminalSnapshot(ctx, pane.ID); err != nil {
+		t.Fatalf("rmux CaptureTerminalSnapshot: %v", err)
+	} else if len(snap.Data) == 0 {
+		t.Fatalf("rmux CaptureTerminalSnapshot returned empty data")
+	}
+
+	if err := drv.ResizePane(ctx, pane.ID, 100, 30); err != nil {
+		t.Fatalf("rmux ResizePane: %v", err)
+	}
+
+	if err := drv.KillPane(ctx, pane.ID); err != nil {
+		t.Fatalf("rmux KillPane: %v", err)
+	}
+}

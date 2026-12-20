@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/fingergohappy/siligod?include_prereleases&style=flat-square)](https://github.com/fingergohappy/siligod/releases)
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/fingergohappy/siligod/release.yml?style=flat-square&label=build%20%26%20release)](https://github.com/fingergohappy/siligod/actions/workflows/release.yml)
 [![Zero CGO](https://img.shields.io/badge/CGO-0%20(static%20binary)-00ADD8?style=flat-square)](go.mod)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20(amd64%20%2F%20arm64)-555555?style=flat-square)](https://github.com/fingergohappy/siligod/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20(rmux)-555555?style=flat-square)](https://github.com/fingergohappy/siligod/releases)
 
 **`siligod`** is the lightweight, zero-CGO Go daemon powering the native **SiliGo** iOS workbench. A single static binary runs as either a central **Hub** (`siligod hub`) or a remote **Worker Node** (`siligod node`), discovering, streaming, and controlling live `tmux` coding agent sessions (**agy**, **Claude Code**, **Codex**, and **Pi**) across Linux and macOS machines.
 
@@ -46,6 +46,26 @@
 - **Offline Push & Live Activities**: Multi-device online presence routing (skips APNs for active foreground devices), lock-screen approval actions (`SILIGO_APPROVAL`), ActivityKit Dynamic Island push-to-update, and automatic `410` stale-token cleanup. Supports direct `.p8` APNs, stateless Cloudflare Worker Push Relay (`deploy/push-relay/`), and Bark fallback.
 - **Bidirectional Media & Agent CLI**: Upload images/files from iOS directly into the agent's pane, or send files/images proactively from any terminal pane via `siligod send <file> --text "..."`.
 - **Isolated User Service Management**: Built-in `siligod service install|start|stop|restart|status` for Linux `systemd --user` (with Fedora `systemd-oomd` protection) and macOS `launchd`.
+
+---
+
+## Prerequisites: `tmux` or `rmux`
+
+`siligod` attaches to live coding agent sessions running inside a terminal multiplexer. Install **one** of the following before starting `siligod`:
+
+- **`tmux`** (recommended on **Linux / macOS**):
+  - Ubuntu / Debian: `sudo apt install tmux`
+  - Fedora / RHEL: `sudo dnf install tmux`
+  - macOS: `brew install tmux`
+- **`rmux`** (cross-platform Rust `tmux`-compatible multiplexer — required for **native Windows**, also supported on Linux / macOS):
+  - Install via Cargo: `cargo install rmux --locked`
+  - Repository: <https://github.com/Helvesec/rmux>
+
+Select the backend with `--mux` or `SILIGOD_MUX` (`auto` | `tmux` | `rmux`, or `SILIGOD_MUX_BIN=<path>`):
+- Default is `auto`: prefers `tmux` on Linux/macOS and `rmux` on Windows.
+- Tested with `rmux v0.11.0` (including `list-panes`, `send-keys`, `capture-pane`, `resize-window`, and `-CC` control-mode streaming).
+
+> **Note for Windows**: Native `siligod.exe` builds with `rmux` support (process-tree/env discovery and Windows Service management are currently minimal stubs; WSL2 + `tmux` + Linux `siligod` remains the most complete option for full auto-discovery).
 
 ---
 
@@ -275,6 +295,7 @@ All Hub and Node settings can be configured via environment variables (`~/.confi
 | `SILIGOD_NODE_ID` | `--id` (`node`) | Local hostname | Remote node identifier |
 | `SILIGOD_LAUNCHERS_FILE` | `--launchers-file` | `~/.config/siligod/launchers.json` | Custom agent launch presets JSON file (hot-reloaded) |
 | `SILIGOD_QUESTION_ANSWER_MODE` | `--question-answer-mode` | `native` | Interactive `ask_question` submission strategy: `native` (TUI keystrokes with auto-fallback to `escape`) or `escape` (dismiss with Esc + text prompt) |
+| `SILIGOD_MUX` / `SILIGOD_MUX_BIN` | `--mux` | `auto` | Terminal multiplexer backend: `auto`, `tmux`, `rmux`, or explicit binary path (`auto` prefers `tmux` on Unix, `rmux` on Windows) |
 
 ### Custom Agent Launch Presets (`launchers.json`)
 

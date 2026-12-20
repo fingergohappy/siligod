@@ -137,8 +137,13 @@ var idleShellCommands = map[string]struct{}{
 	"csh":     {},
 	"nu":      {},
 	"nushell": {},
-	"pwsh":    {},
-	"elvish":  {},
+	"pwsh":       {},
+	"pwsh.exe":   {},
+	"powershell": {},
+	"powershell.exe": {},
+	"cmd":        {},
+	"cmd.exe":    {},
+	"elvish":     {},
 	"xonsh":   {},
 }
 

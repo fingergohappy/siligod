@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -38,6 +40,7 @@ type HubConfig struct {
 	PushRelayToken     string
 	LaunchersFile      string
 	QuestionAnswerMode string
+	MuxBin             string
 }
 
 // NodeConfig holds runtime configuration for `siligod node`.
@@ -46,6 +49,7 @@ type NodeConfig struct {
 	NodeID         string
 	ClusterSecret  string
 	HookListenAddr string
+	MuxBin         string
 }
 
 // DefaultDBPath resolves an isolated per-user data path for siligod without touching legacy silico paths.
@@ -104,6 +108,7 @@ func LoadHubFromEnv() HubConfig {
 		PushRelayToken:     strings.TrimSpace(os.Getenv("SILIGOD_PUSH_RELAY_TOKEN")),
 		LaunchersFile:      DefaultLaunchersPath(),
 		QuestionAnswerMode: strings.ToLower(envOr("SILIGOD_QUESTION_ANSWER_MODE", QuestionAnswerModeNative)),
+		MuxBin:             envOr("SILIGOD_MUX_BIN", envOr("SILIGOD_MUX", "auto")),
 	}
 }
 
@@ -172,7 +177,27 @@ func LoadNodeFromEnv() NodeConfig {
 		NodeID:         envOr("SILIGOD_NODE_ID", DefaultMachineID()),
 		ClusterSecret:  strings.TrimSpace(os.Getenv("SILIGOD_CLUSTER_SECRET")),
 		HookListenAddr: envOr("SILIGOD_HOOK_LISTEN", "127.0.0.1:7393"),
+		MuxBin:         envOr("SILIGOD_MUX_BIN", envOr("SILIGOD_MUX", "auto")),
 	}
+}
+
+// ResolveMuxBin resolves "auto", "tmux", "rmux", or an explicit binary path to a runnable multiplexer command.
+// On Windows, "auto" prefers rmux then tmux; on Unix, "auto" prefers tmux then rmux.
+func ResolveMuxBin(pref string) string {
+	p := strings.TrimSpace(pref)
+	if p == "" || strings.EqualFold(p, "auto") {
+		candidates := []string{"tmux", "rmux"}
+		if runtime.GOOS == "windows" {
+			candidates = []string{"rmux", "tmux"}
+		}
+		for _, c := range candidates {
+			if path, err := exec.LookPath(c); err == nil && path != "" {
+				return c
+			}
+		}
+		return candidates[0]
+	}
+	return p
 }
 
 // Validate checks NodeConfig consistency.

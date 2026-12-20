@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/fingergohappy/siligod?include_prereleases&style=flat-square)](https://github.com/fingergohappy/siligod/releases)
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/fingergohappy/siligod/release.yml?style=flat-square&label=build%20%26%20release)](https://github.com/fingergohappy/siligod/actions/workflows/release.yml)
 [![Zero CGO](https://img.shields.io/badge/CGO-0%20(%E9%9D%99%E6%80%81%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6)-00ADD8?style=flat-square)](go.mod)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20(amd64%20%2F%20arm64)-555555?style=flat-square)](https://github.com/fingergohappy/siligod/releases)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20(rmux)-555555?style=flat-square)](https://github.com/fingergohappy/siligod/releases)
 
 **`siligod`** 是原生 **SiliGo** iOS 客户端的轻量级、零 CGO Go 后台守护进程。单一静态二进制同时支持 **中心主控（`siligod hub`）** 与 **远端工作节点（`siligod node`）** 双角色，用于在 Linux 与 macOS 多台机器上自动发现、实时监听、汇总并操控 `tmux` 中运行中的 **agy**、**Claude Code**、**Codex**、**Pi** 编码 Agent 会话。
 
@@ -46,6 +46,26 @@
 - **锁屏审批、APNs 推送与灵动岛**：基于 `deviceId` 多端在线感知（前台在线设备自动跳过 APNs，仅离线/锁屏设备收推送），支持 `SILIGO_APPROVAL` 锁屏快捷审批、ActivityKit 灵动岛远程更新与 `410` 失效 Token 自动清理；兼容直连 `.p8` APNs、无状态 Cloudflare Worker Push Relay（`deploy/push-relay/`）与 Bark 兜底。
 - **双向图片/文件传输与 Agent CLI**：iOS 发图自动跨机落盘并把路径注入对应 pane；任意终端 Agent 可通过 `siligod send <文件> --text "..."` 主动把图片/文件发到手机。
 - **开箱即用的系统服务管理**：内置 `siligod service install|start|stop|restart|status`，自动管理 Linux `systemd --user`（内置 Fedora `systemd-oomd` 防误杀配置）与 macOS `launchd` LaunchAgent。
+
+---
+
+## 前置依赖：需要 `tmux` 或 `rmux`
+
+`siligod` 通过终端复用器接管真实运行中的 Agent 会话，启动前请先安装以下**任意一个**：
+
+- **`tmux`**（**Linux / macOS** 推荐）：
+  - Ubuntu / Debian：`sudo apt install tmux`
+  - Fedora / RHEL：`sudo dnf install tmux`
+  - macOS：`brew install tmux`
+- **`rmux`**（基于 Rust 的 `tmux` 兼容复用器 — **原生 Windows 必需**，同样支持 Linux / macOS）：
+  - 通过 Cargo 安装：`cargo install rmux --locked`
+  - 仓库地址：<https://github.com/Helvesec/rmux>
+
+通过 `--mux` 或环境变量 `SILIGOD_MUX` 选择后端（可选 `auto` / `tmux` / `rmux`，或用 `SILIGOD_MUX_BIN` 指定二进制路径）：
+- 默认为 `auto`：Linux/macOS 优先找 `tmux`，Windows 优先找 `rmux`。
+- 已实测兼容 `rmux v0.11.0`（`list-panes`、`send-keys`、`capture-pane`、`resize-window` 及 `-CC` 控制模式实时输出流）。
+
+> **Windows 提示**：现已支持交叉编译原生 `siligod.exe` 并搭配 `rmux` 使用；目前 Windows 端进程树/环境变量探测与系统服务托管仍为最小占位，如需开箱即用的完整自动发现体验，仍推荐 **WSL2 + `tmux` + Linux 版 `siligod`**。
 
 ---
 
@@ -275,6 +295,7 @@ tailscale ip -4
 | `SILIGOD_NODE_ID` | `--id`（`node`） | 本机主机名 | 远端节点标识 |
 | `SILIGOD_LAUNCHERS_FILE` | `--launchers-file` | `~/.config/siligod/launchers.json` | 自定义 Agent 启动预设 JSON 文件（热加载免重启） |
 | `SILIGOD_QUESTION_ANSWER_MODE` | `--question-answer-mode` | `native` | 交互式问题卡片作答策略：`native`（优先原生 TUI 按键选中提交，异常自动回退 `escape`）或 `escape`（`Esc` 关弹窗后文本注入） |
+| `SILIGOD_MUX` / `SILIGOD_MUX_BIN` | `--mux` | `auto` | 终端复用器后端：`auto`、`tmux`、`rmux` 或二进制路径（`auto` 在 Linux/macOS 优先 `tmux`，Windows 优先 `rmux`） |
 
 ### 自定义 Agent 启动预设（`launchers.json`）
 

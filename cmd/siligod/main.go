@@ -118,6 +118,7 @@ func runHub(args []string) error {
 	fs.StringVar(&cfg.MachineID, "machine-id", cfg.MachineID, "Hub machine identifier")
 	fs.StringVar(&cfg.LaunchersFile, "launchers-file", cfg.LaunchersFile, "Path to custom agent launch presets JSON file")
 	fs.StringVar(&cfg.QuestionAnswerMode, "question-answer-mode", cfg.QuestionAnswerMode, "How to submit ask_question answers to agent TUI: native or escape")
+	fs.StringVar(&cfg.MuxBin, "mux", cfg.MuxBin, "Multiplexer backend: auto|tmux|rmux or binary path")
 	fs.BoolVar(&cfg.DemoMode, "demo", cfg.DemoMode, "Seed demo machines, sessions, approvals, questions, and diffs")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -176,7 +177,9 @@ func runHub(args []string) error {
 		}
 	} else {
 		reg := builtins.DefaultRegistry()
-		tmuxDrv := tmux.NewDriver()
+		muxBin := config.ResolveMuxBin(cfg.MuxBin)
+		log.Printf("multiplexer backend: %s", muxBin)
+		tmuxDrv := tmux.NewDriverWithBin(muxBin)
 		cursorFile := filepath.Join(filepath.Dir(cfg.DBPath), "cursors.json")
 		w := watcher.New(watcher.Options{
 			Registry:   reg,
@@ -290,6 +293,7 @@ func runNode(args []string) error {
 	fs.StringVar(&cfg.NodeID, "id", cfg.NodeID, "Remote node identifier")
 	fs.StringVar(&cfg.ClusterSecret, "secret", cfg.ClusterSecret, "Cluster HMAC shared secret")
 	fs.StringVar(&cfg.HookListenAddr, "hook-listen", cfg.HookListenAddr, "Loopback listen address for local agent hooks")
+	fs.StringVar(&cfg.MuxBin, "mux", cfg.MuxBin, "Multiplexer backend: auto|tmux|rmux or binary path")
 	fs.StringVar(&hookSecret, "hook-secret", hookSecret, "HMAC secret for local /internal/hook")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -301,6 +305,8 @@ func runNode(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	muxBin := config.ResolveMuxBin(cfg.MuxBin)
+	log.Printf("multiplexer backend: %s", muxBin)
 	cursorFile := filepath.Join(filepath.Dir(config.DefaultDBPath()), "node-cursors.json")
 	runner := cluster.NewNodeRunner(cluster.NodeRunnerOptions{
 		HubURL:         cfg.HubURL,
@@ -309,7 +315,7 @@ func runNode(args []string) error {
 		HookListenAddr: cfg.HookListenAddr,
 		HookSecret:     hookSecret,
 		CursorPath:     cursorFile,
-		Mux:            tmux.NewDriver(),
+		Mux:            tmux.NewDriverWithBin(muxBin),
 		Registry:       builtins.DefaultRegistry(),
 	})
 

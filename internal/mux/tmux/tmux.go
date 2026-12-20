@@ -53,16 +53,34 @@ type Driver struct {
 
 // NewDriver creates a tmux Driver using the default system tmux socket.
 func NewDriver() *Driver {
+	return NewDriverWithBin("tmux")
+}
+
+// NewDriverWithBin creates a Driver backed by a tmux-compatible multiplexer binary (e.g. "tmux" or "rmux").
+func NewDriverWithBin(bin string) *Driver {
+	b := strings.TrimSpace(bin)
+	if b == "" {
+		b = "tmux"
+	}
 	return &Driver{
-		Bin:       "tmux",
+		Bin:       b,
 		paneLocks: make(map[string]*sync.Mutex),
 	}
 }
 
 // NewIsolatedDriver creates a tmux Driver targeting a dedicated `-L <socket>` server.
 func NewIsolatedDriver(socketName string) *Driver {
+	return NewIsolatedDriverWithBin("tmux", socketName)
+}
+
+// NewIsolatedDriverWithBin creates a Driver backed by bin targeting a dedicated `-L <socket>` server.
+func NewIsolatedDriverWithBin(bin, socketName string) *Driver {
+	b := strings.TrimSpace(bin)
+	if b == "" {
+		b = "tmux"
+	}
 	return &Driver{
-		Bin:        "tmux",
+		Bin:        b,
 		SocketName: socketName,
 		paneLocks:  make(map[string]*sync.Mutex),
 	}

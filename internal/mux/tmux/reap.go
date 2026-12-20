@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/fingergohappy/siligod/internal/mux"
@@ -117,7 +116,7 @@ func reapPaneVictims(ctx context.Context, victims []paneVictim, grace time.Durat
 	}
 
 	for _, v := range alive {
-		_ = syscall.Kill(v.pid, syscall.SIGTERM)
+		terminatePID(v.pid)
 	}
 
 	deadline := time.Now().Add(grace)
@@ -132,7 +131,7 @@ func reapPaneVictims(ctx context.Context, victims []paneVictim, grace time.Durat
 
 	for _, v := range alive {
 		if victimMatches(v) {
-			_ = syscall.Kill(v.pid, syscall.SIGKILL)
+			killPID(v.pid)
 		}
 	}
 }
@@ -151,7 +150,7 @@ func victimMatches(v paneVictim) bool {
 	if v.pid <= 1 {
 		return false
 	}
-	if err := syscall.Kill(v.pid, 0); err != nil {
+	if !pidAlive(v.pid) {
 		return false
 	}
 	if v.startTime != "" {

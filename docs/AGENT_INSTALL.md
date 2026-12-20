@@ -24,14 +24,18 @@
 
 ```bash
 uname -s -m
-command -v tmux && tmux -V || echo "WARNING: tmux not installed"
+command -v tmux && tmux -V || echo "tmux not installed"
+command -v rmux && rmux --version || echo "rmux not installed"
 command -v tailscale && tailscale ip -4 || echo "tailscale not installed / not logged in"
 ls -la ~/.local/bin/siligod ~/.config/siligod/env 2>/dev/null || true
 ```
 
 确认项：
-- 系统必须是 Linux 或 macOS（`amd64` / `arm64`）。
-- 若需要实时接管终端会话，确保已安装 `tmux`。
+- 系统支持 Linux / macOS（`amd64` / `arm64`）以及原生 Windows（`amd64`，实验性）。
+- **必须安装 `tmux` 或 `rmux` 其中之一**（否则 `siligod` 无法接管/发现终端会话）：
+  - **Linux / macOS**：优先用 `tmux`（`sudo apt install tmux` / `sudo dnf install tmux` / `brew install tmux`）；也可用 `rmux`。
+  - **原生 Windows**：必须安装 `rmux`（`cargo install rmux --locked`，详见 <https://github.com/Helvesec/rmux>），或改用 **WSL2 + `tmux` + Linux 版 `siligod`**。
+  - 若使用 `rmux`，可通过 `--mux rmux` 或在 `~/.config/siligod/env` 中设置 `SILIGOD_MUX=rmux` 显式指定（默认 `auto` 会在 Linux/macOS 优先找 `tmux`，在 Windows 优先找 `rmux`）。
 - 如需跨网远程访问，确认已安装并登录 `tailscale`（获取本机 `100.x.x.x`）。
 
 ---
@@ -87,6 +91,10 @@ cat > ~/.config/siligod/env <<'EOF'
 SILIGOD_LISTEN=0.0.0.0:7392
 SILIGOD_TOKEN=<请替换为强密码>
 SILIGOD_MACHINE_ID=<本机标识，如 linux-hub>
+
+# 可选：终端复用器后端（auto | tmux | rmux），默认 auto（Unix 优先 tmux，Windows 优先 rmux）
+# SILIGOD_MUX=tmux
+# SILIGOD_MUX_BIN=/path/to/rmux
 
 # 可选：多机集群共享密钥（要接入 siligod node 时必填）
 # SILIGOD_CLUSTER_SECRET=<随机生成的长密钥>

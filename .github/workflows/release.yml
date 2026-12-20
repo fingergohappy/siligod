@@ -79,20 +79,28 @@ jobs:
           MODULE="github.com/fingergohappy/siligod"
           LDFLAGS="-s -w -X ${MODULE}/internal/version.Version=${VERSION} -X ${MODULE}/internal/version.Commit=${COMMIT} -X ${MODULE}/internal/version.BuildTime=${BUILD_TIME}"
 
-          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
+          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
             STAGE="$(mktemp -d)"
             echo "==> Building ${GOOS}/${GOARCH}"
+            BIN_NAME="siligod"
+            if [ "${GOOS}" = "windows" ]; then
+              BIN_NAME="siligod.exe"
+            fi
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
-              go build -trimpath -ldflags="${LDFLAGS}" -o "${STAGE}/siligod" ./cmd/siligod
+              go build -trimpath -ldflags="${LDFLAGS}" -o "${STAGE}/${BIN_NAME}" ./cmd/siligod
 
             if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
-              "${STAGE}/siligod" version
+              "${STAGE}/${BIN_NAME}" version
             fi
 
             cp README.md README.zh-CN.md "${STAGE}/"
-            tar -C "${STAGE}" -czf "dist/siligod-${GOOS}-${GOARCH}.tar.gz" siligod README.md README.zh-CN.md
+            if [ "${GOOS}" = "windows" ]; then
+              (cd "${STAGE}" && zip -q "${GITHUB_WORKSPACE}/dist/siligod-${GOOS}-${GOARCH}.zip" "${BIN_NAME}" README.md README.zh-CN.md)
+            else
+              tar -C "${STAGE}" -czf "dist/siligod-${GOOS}-${GOARCH}.tar.gz" "${BIN_NAME}" README.md README.zh-CN.md
+            fi
             rm -rf "${STAGE}"
           done
 
@@ -101,7 +109,7 @@ jobs:
 
           (
             cd dist
-            LC_ALL=C sha256sum siligod-*.tar.gz > SHA256SUMS.txt
+            LC_ALL=C sha256sum siligod-*.tar.gz siligod-*.zip > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
           ls -lh dist/
