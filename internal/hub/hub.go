@@ -851,6 +851,7 @@ func (h *Hub) CreateSession(ctx context.Context, req protocol.CreateSessionReque
 		CtxPct:      0,
 		QuotaText:   "5h 100%",
 		QuotaPct:    100,
+		Quotas:      []protocol.QuotaWindow{},
 		Status:      status,
 		Attached:    true,
 		Pinned:      false,
@@ -1719,6 +1720,8 @@ func (h *Hub) buildModelCatalog(sess protocol.AgentSession) protocol.ModelCatalo
 
 	models := make([]protocol.ModelOption, len(pdef.Models))
 	copy(models, pdef.Models)
+	quotas := make([]protocol.QuotaWindow, len(sess.Quotas))
+	copy(quotas, sess.Quotas)
 	return protocol.ModelCatalogResponse{
 		SessionID:            sess.ID,
 		Provider:             sess.Provider,
@@ -1728,6 +1731,7 @@ func (h *Hub) buildModelCatalog(sess protocol.AgentSession) protocol.ModelCatalo
 		CtxPct:               sess.CtxPct,
 		QuotaText:            sess.QuotaText,
 		QuotaPct:             sess.QuotaPct,
+		Quotas:               quotas,
 		SupportsModelSwitch:  len(models) > 0,
 		SupportsEffortSwitch: true,
 		Models:               models,

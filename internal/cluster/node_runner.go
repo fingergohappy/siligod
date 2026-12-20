@@ -479,6 +479,16 @@ func (r *NodeRunner) dispatchRPC(ctx context.Context, method string, rawParams j
 								det.QuotaText = qt
 								det.QuotaPct = qp
 							}
+							if qws := usage.FormatQuotaWindows(u); len(qws) > 0 {
+								det.Quotas = make([]protocol.QuotaWindow, len(qws))
+								for i, q := range qws {
+									det.Quotas[i] = protocol.QuotaWindow{
+										Window:       q.Window,
+										RemainingPct: q.RemainingPct,
+										ResetIn:      q.ResetIn,
+									}
+								}
+							}
 						}
 						if ms, msErr := prov.InspectModelState(ctx, p.ID, screen, det.TranscriptPath, r.opts.Env); msErr == nil {
 							det.ModelID = ms.CurrentModelID

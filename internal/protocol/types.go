@@ -94,6 +94,13 @@ type BarePane struct {
 	CanLaunch bool   `json:"canLaunch"`
 }
 
+// QuotaWindow represents a single normalized remaining-quota window (e.g. "5h" or "7d").
+type QuotaWindow struct {
+	Window       string `json:"window"`       // "5h" | "7d"
+	RemainingPct int    `json:"remainingPct"` // 0..100
+	ResetIn      string `json:"resetIn"`      // e.g. "3h26m", "1d5h", "" if unknown
+}
+
 // QueuedPrompt is a prompt waiting in a session's outbound queue.
 type QueuedPrompt struct {
 	ID        string `json:"id"`
@@ -150,6 +157,7 @@ type AgentSession struct {
 	CtxPct          int                  `json:"ctxPct"`
 	QuotaText       string               `json:"quotaText"`
 	QuotaPct        int                  `json:"quotaPct"`
+	Quotas          []QuotaWindow        `json:"quotas"`
 	Status          SessionStatus        `json:"status"`
 	Attached        bool                 `json:"attached"`
 	Pinned          bool                 `json:"pinned"`
@@ -368,6 +376,7 @@ type ModelCatalogResponse struct {
 	CtxTokens            string        `json:"ctxTokens"`
 	QuotaText            string        `json:"quotaText"`
 	QuotaPct             int           `json:"quotaPct"`
+	Quotas               []QuotaWindow `json:"quotas"`
 	SupportsModelSwitch  bool          `json:"supportsModelSwitch"`
 	SupportsEffortSwitch bool          `json:"supportsEffortSwitch"`
 	Models               []ModelOption `json:"models"`

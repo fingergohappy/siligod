@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -435,6 +436,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 		}
 
 		prevBranch, prevModel, prevModelShort, prevEffort, prevCtx, prevQuota, prevSendNow, prevStatus := sess.Branch, sess.ModelID, sess.ModelShort, sess.Effort, sess.CtxPct, sess.QuotaText, sess.SupportsSendNow, sess.Status
+		prevQuotas := slices.Clone(sess.Quotas)
 		sess.SupportsSendNow = h.sendNowCapability(hit.ProviderID).SupportsTrigger
 		if br := gitdiff.ReadBranchFast(p.Cwd); br != "" {
 			sess.Branch = br
@@ -457,6 +459,9 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 					if qt, qp := usage.FormatQuotaText(u); qt != "" {
 						sess.QuotaText = qt
 						sess.QuotaPct = qp
+					}
+					if qws := quotaWindowsFromUsage(u); len(qws) > 0 {
+						sess.Quotas = qws
 					}
 				}
 				if prov := reg.Get(hit.ProviderID); prov != nil {
@@ -494,6 +499,7 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 			sess.Effort != prevEffort ||
 			sess.CtxPct != prevCtx ||
 			sess.QuotaText != prevQuota ||
+			!slices.Equal(sess.Quotas, prevQuotas) ||
 			sess.SupportsSendNow != prevSendNow ||
 			sess.Status != prevStatus ||
 			bgChanged
@@ -695,6 +701,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 		}
 		sess := existing
 		prevBranch, prevModel, prevModelShort, prevEffort, prevCtx, prevQuota, prevSendNow, prevStatus := sess.Branch, sess.ModelID, sess.ModelShort, sess.Effort, sess.CtxPct, sess.QuotaText, sess.SupportsSendNow, sess.Status
+		prevQuotas := slices.Clone(sess.Quotas)
 		if getErr != nil {
 			sess = protocol.AgentSession{
 				ID:              sessID,
@@ -729,6 +736,9 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			sess.QuotaText = d.QuotaText
 			sess.QuotaPct = d.QuotaPct
 		}
+		if len(d.Quotas) > 0 {
+			sess.Quotas = slices.Clone(d.Quotas)
+		}
 		if d.ModelID != "" {
 			sess.ModelID = d.ModelID
 		}
@@ -760,6 +770,7 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 			sess.Effort != prevEffort ||
 			sess.CtxPct != prevCtx ||
 			sess.QuotaText != prevQuota ||
+			!slices.Equal(sess.Quotas, prevQuotas) ||
 			sess.SupportsSendNow != prevSendNow ||
 			sess.Status != prevStatus ||
 			bgChanged
@@ -2292,6 +2303,8 @@ func (h *Hub) inspectLiveModels(ctx context.Context, sess protocol.AgentSession)
 	if curEff == "" {
 		curEff = sess.Effort
 	}
+	quotas := make([]protocol.QuotaWindow, len(sess.Quotas))
+	copy(quotas, sess.Quotas)
 	return protocol.ModelCatalogResponse{
 		SessionID:            sess.ID,
 		Provider:             sess.Provider,
@@ -2301,10 +2314,27 @@ func (h *Hub) inspectLiveModels(ctx context.Context, sess protocol.AgentSession)
 		CtxPct:               sess.CtxPct,
 		QuotaText:            sess.QuotaText,
 		QuotaPct:             sess.QuotaPct,
+		Quotas:               quotas,
 		SupportsModelSwitch:  snap.SupportsModelSwitch,
 		SupportsEffortSwitch: snap.SupportsEffortSwitch,
 		Models:               models,
 	}, true
+}
+
+func quotaWindowsFromUsage(u *usage.Snapshot) []protocol.QuotaWindow {
+	raw := usage.FormatQuotaWindows(u)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]protocol.QuotaWindow, len(raw))
+	for i, q := range raw {
+		out[i] = protocol.QuotaWindow{
+			Window:       q.Window,
+			RemainingPct: q.RemainingPct,
+			ResetIn:      q.ResetIn,
+		}
+	}
+	return out
 }
 
 func (h *Hub) injectLiveModelSwitch(ctx context.Context, sess protocol.AgentSession, modelID, effort string) {

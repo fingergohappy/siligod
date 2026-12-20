@@ -276,6 +276,9 @@ func (s *Store) UpsertSession(ctx context.Context, sess protocol.AgentSession) e
 	if sess.Queue == nil {
 		sess.Queue = []protocol.QueuedPrompt{}
 	}
+	if sess.Quotas == nil {
+		sess.Quotas = []protocol.QuotaWindow{}
+	}
 	raw, err := json.Marshal(sess)
 	if err != nil {
 		return err
@@ -309,6 +312,9 @@ func (s *Store) GetSession(ctx context.Context, id string) (protocol.AgentSessio
 	if sess.Queue == nil {
 		sess.Queue = []protocol.QueuedPrompt{}
 	}
+	if sess.Quotas == nil {
+		sess.Quotas = []protocol.QuotaWindow{}
+	}
 	return sess, nil
 }
 
@@ -332,6 +338,9 @@ func (s *Store) ListSessions(ctx context.Context) ([]protocol.AgentSession, erro
 		}
 		if sess.Queue == nil {
 			sess.Queue = []protocol.QueuedPrompt{}
+		}
+		if sess.Quotas == nil {
+			sess.Quotas = []protocol.QuotaWindow{}
 		}
 		out = append(out, sess)
 	}

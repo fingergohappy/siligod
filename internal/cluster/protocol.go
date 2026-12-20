@@ -149,9 +149,10 @@ type RemoteDetectedPane struct {
 	ModelShort         string `json:"modelShort,omitempty"`
 	Effort             string `json:"effort,omitempty"`
 	CtxPct             *int   `json:"ctxPct,omitempty"`
-	QuotaText          string `json:"quotaText,omitempty"`
-	QuotaPct           int    `json:"quotaPct,omitempty"`
-	ScreenBusy         *bool                           `json:"screenBusy,omitempty"`
+	QuotaText          string                 `json:"quotaText,omitempty"`
+	QuotaPct           int                    `json:"quotaPct,omitempty"`
+	Quotas             []protocol.QuotaWindow `json:"quotas,omitempty"`
+	ScreenBusy         *bool                  `json:"screenBusy,omitempty"`
 	ScreenInterrupted  bool                            `json:"screenInterrupted,omitempty"`
 	ScreenBackground   *usage.ScreenBackgroundSnapshot `json:"screenBackground,omitempty"`
 }

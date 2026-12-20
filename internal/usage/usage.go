@@ -683,3 +683,34 @@ func FormatQuotaText(s *Snapshot) (string, int) {
 	}
 	return "", 0
 }
+
+// QuotaWindow represents one normalized remaining-quota window ("5h" or "7d").
+type QuotaWindow struct {
+	Window       string
+	RemainingPct int
+	ResetIn      string
+}
+
+// FormatQuotaWindows returns structured quota windows in deterministic order ("5h" then "7d").
+// Returns a non-nil empty slice when no windows are present.
+func FormatQuotaWindows(s *Snapshot) []QuotaWindow {
+	out := []QuotaWindow{}
+	if s == nil {
+		return out
+	}
+	if s.FiveHour != nil {
+		out = append(out, QuotaWindow{
+			Window:       "5h",
+			RemainingPct: s.FiveHour.RemainingPct,
+			ResetIn:      s.FiveHour.ResetIn,
+		})
+	}
+	if s.Weekly != nil {
+		out = append(out, QuotaWindow{
+			Window:       "7d",
+			RemainingPct: s.Weekly.RemainingPct,
+			ResetIn:      s.Weekly.ResetIn,
+		})
+	}
+	return out
+}

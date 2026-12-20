@@ -54,3 +54,48 @@ func TestParseMultiQuotaGroupDisambiguation(t *testing.T) {
 		t.Fatalf("expected 3p-5h (55%%) for Claude model, got %+v", got)
 	}
 }
+
+func TestFormatQuotaWindows(t *testing.T) {
+	t.Run("both 5h and 7d with resetIn", func(t *testing.T) {
+		snap := &Snapshot{
+			FiveHour: &WindowSnapshot{RemainingPct: 86, ResetIn: "3h26m"},
+			Weekly:   &WindowSnapshot{RemainingPct: 72, ResetIn: "1d5h"},
+		}
+		got := FormatQuotaWindows(snap)
+		if len(got) != 2 {
+			t.Fatalf("expected 2 windows, got %+v", got)
+		}
+		if got[0].Window != "5h" || got[0].RemainingPct != 86 || got[0].ResetIn != "3h26m" {
+			t.Fatalf("unexpected 5h window: %+v", got[0])
+		}
+		if got[1].Window != "7d" || got[1].RemainingPct != 72 || got[1].ResetIn != "1d5h" {
+			t.Fatalf("unexpected 7d window: %+v", got[1])
+		}
+	})
+
+	t.Run("only 7d without 5h", func(t *testing.T) {
+		snap := &Snapshot{
+			Weekly: &WindowSnapshot{RemainingPct: 64, ResetIn: "2d3h"},
+		}
+		got := FormatQuotaWindows(snap)
+		if len(got) != 1 {
+			t.Fatalf("expected 1 window, got %+v", got)
+		}
+		if got[0].Window != "7d" || got[0].RemainingPct != 64 || got[0].ResetIn != "2d3h" {
+			t.Fatalf("unexpected 7d window: %+v", got[0])
+		}
+		qText, qPct := FormatQuotaText(snap)
+		if qText != "7d 64%" || qPct != 64 {
+			t.Fatalf("FormatQuotaText = (%q, %d)", qText, qPct)
+		}
+	})
+
+	t.Run("no quotas returns empty non-nil slice", func(t *testing.T) {
+		if got := FormatQuotaWindows(nil); got == nil || len(got) != 0 {
+			t.Fatalf("expected empty non-nil slice for nil snapshot, got %#v", got)
+		}
+		if got := FormatQuotaWindows(&Snapshot{}); got == nil || len(got) != 0 {
+			t.Fatalf("expected empty non-nil slice for empty snapshot, got %#v", got)
+		}
+	})
+}
