@@ -62,7 +62,7 @@ More installer options:
 
 ```bash
 # Install a specific version
-curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.2.0
 
 # Install rolling nightly build from main
 curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version nightly
@@ -113,6 +113,8 @@ curl -s http://127.0.0.1:7392/v1/health
 ```
 
 > Want to preview without running live `tmux` agents? Append `--demo` to seed sample machines, sessions, approvals, questions, and Git diffs.
+
+> Want to let an AI coding agent (Claude Code / Codex / agy / Pi) install and verify everything for you? Hand it [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md).
 
 ### 2. Run as a Persistent User Service (Optional)
 
@@ -214,7 +216,23 @@ Choose one of the following listen modes:
 
 > Traffic over Tailscale is already end-to-end encrypted by WireGuard, even when connecting with plain `http://`.
 
-### 5. Optional: HTTPS via MagicDNS & Multi-Machine Cluster
+### 5. Performance & Latency Tips (Shadowrocket / Older Tailscale Clients)
+
+If SiliGo feels slow, stalls during reconnects, or lags in the live terminal view over **Shadowrocket's built-in Tailscale**:
+
+- **Why it happens**: Shadowrocket bundles an older Tailscale client version that uses an older protocol and may fail to work well with newer official DERP relays or direct hole-punching, often falling back to high-latency overseas relays.
+- **How to speed it up**:
+  1. **Recommended — Use the official Tailscale iOS app**: Install the latest official Tailscale app from the App Store so both ends negotiate the latest protocol, NAT traversal, and DERP relays.
+  2. **If you must use Shadowrocket**: Deploy a **legacy-protocol-compatible DERP relay** on your own nearby/low-latency relay server and register it in your Tailscale ACL `derpMap` so older clients can route through a fast regional relay instead of distant default relays.
+- **Verify your path and RTT**:
+  ```bash
+  tailscale status
+  tailscale ping -c 5 <peer-tailscale-ip>
+  tailscale netcheck
+  ```
+  Aim for `direct` (or a nearby custom `relay` region) rather than a distant default DERP region. For step-by-step troubleshooting and a `derpMap` template, see [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md).
+
+### 6. Optional: HTTPS via MagicDNS & Multi-Machine Cluster
 
 - **HTTPS with `tailscale serve` (MagicDNS)**:
   Enable **MagicDNS** and **HTTPS Certificates** in your Tailscale Admin Console, keep `siligod hub` bound to `127.0.0.1:7392`, and expose it with:

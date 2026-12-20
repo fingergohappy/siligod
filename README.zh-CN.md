@@ -62,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.
 
 ```bash
 # 安装指定版本
-curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.2.0
 
 # 安装 main 分支最新自动构建版（nightly）
 curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version nightly
@@ -113,6 +113,8 @@ curl -s http://127.0.0.1:7392/v1/health
 ```
 
 > 暂未运行真实 `tmux` Agent 时，可追加 `--demo` 参数启动内置演示数据体验完整界面。
+
+> 想直接让编码 Agent（Claude Code / Codex / agy / Pi）帮你一键安装、配置服务和排查？把 [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md) 交给它即可。
 
 ### 2. 配置为后台常驻服务（可选）
 
@@ -214,7 +216,23 @@ tailscale ip -4
 
 > 即使填写 `http://`，经由 Tailscale 传输的全部流量也已经过 WireGuard 端到端加密。
 
-### 5. 进阶可选：MagicDNS HTTPS 与跨网多机集群
+### 5. 连接卡顿优化与提速（小火箭 / 旧版 Tailscale）
+
+如果你在 iPhone 上通过 **Shadowrocket（小火箭）自带的 Tailscale** 连接 `siligod` 时感觉明显卡顿、列表加载慢或真终端掉帧：
+
+- **原因**：小火箭自带的 Tailscale 客户端版本太低，协议较旧，兼容性与打洞能力不如新版官方客户端，容易被迫绕行高延迟的官方海外 DERP 中继。
+- **如何提升速度**：
+  1. **最推荐：改用官方 Tailscale iOS App**：在 App Store 安装最新版官方 Tailscale 并登录同一账号，可直接使用最新协议、更稳定的打洞直连与 DERP 中继，延迟最低。
+  2. **若必须使用小火箭：使用兼容旧版协议的自建 DERP 中继**：在中继服务器上搭建兼容旧版 Tailscale 协议的 DERP 服务，并在 Tailscale 控制台 ACL 的 `derpMap` 中配置该就近节点，让旧版客户端走低延迟中继而不是远端官方节点。
+- **排查当前路径与延迟**：
+  ```bash
+  tailscale status
+  tailscale ping -c 5 <对端Tailscale_IP>
+  tailscale netcheck
+  ```
+  理想状态是 `direct`（直连）或命中就近的自建 `relay` 区域。完整安装、升级、`derpMap` 示例与排错步骤见 [`docs/AGENT_INSTALL.md`](docs/AGENT_INSTALL.md)。
+
+### 6. 进阶可选：MagicDNS HTTPS 与跨网多机集群
 
 - **通过 `tailscale serve` 开启 MagicDNS HTTPS**：
   在 Tailscale 控制台开启 **MagicDNS** 与 **HTTPS Certificates** 后，保持 `siligod hub` 仅监听本机 `127.0.0.1:7392`，再执行：
