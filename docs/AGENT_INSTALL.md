@@ -1,67 +1,75 @@
-# siligod Agent 安装与运维指引（给编码 Agent 阅读）
+# siligod Agent 安装与部署指引
 
-本文档专门面向 **Claude Code / Codex / agy / Pi** 等终端编码 Agent，帮助你在用户授权下，安全、完整地完成 **`siligod`** 的安装、配置、升级、服务托管、远端节点接入以及 **Tailscale / 小火箭（Shadowrocket）卡顿提速排查**。
+本文档面向 **Claude Code / Codex / agy / Pi** 等编码 Agent。用户把本文件交给你时，**先按第 1 节向用户确认关键选项**，再按确认结果执行安装、配置、验证和交付。
 
-> 你也可以把本文件链接直接发给用户或另一个 Agent 执行：
-> `https://github.com/fingergohappy/siligod/blob/main/docs/AGENT_INSTALL.md`
-
----
-
-## 0. 执行原则（必读）
-
-1. **只安装当前角色需要的模式**：
-   - 主控机（iOS 端直接连接的机器）运行 `siligod hub`。
-   - 其他需要纳管的 Linux / macOS 机器运行 `siligod node`。
-2. **保护密钥**：`SILIGOD_TOKEN`、`SILIGOD_CLUSTER_SECRET`、`SILIGOD_PUSH_RELAY_TOKEN` 写入 `~/.config/siligod/env`（权限 `0600`），不要把明文密码打印到公开日志或仓库中。
-3. **原子替换升级**：如果 `~/.local/bin/siligod` 正在运行，先下载/编译到临时路径再 `mv` 覆盖，然后重启用户服务。
-4. **不要触碰无关服务**：`siligod` 使用独立的用户级服务 `siligod.service`（Linux `systemd --user`）或 LaunchAgent（macOS `launchd`）。
+> 在线地址：`https://github.com/fingergohappy/siligod/blob/main/docs/AGENT_INSTALL.md`
 
 ---
 
-## 1. 环境预检
+## 第 0 步：执行约束
+
+1. **先问后做**：未确认“单机/集群”、“是否用 Tailscale”、“用 `tmux` 还是 `rmux`”之前，不要擅自改动系统防火墙、ACL 或写入配置。
+2. **保护密钥**：`SILIGOD_TOKEN`、`SILIGOD_CLUSTER_SECRET`、`SILIGOD_PUSH_RELAY_TOKEN` 只写入 `~/.config/siligod/env`（权限 `0600`），不要打印明文密码到公开输出或提交到 git。
+3. **原子替换升级**：升级运行中的 `~/.local/bin/siligod` 时，先写临时文件再 `mv` 覆盖，最后重启用户服务。
+4. **隔离托管**：只管理 `siligod` 自己的用户级服务（Linux `systemd --user` / macOS `launchd`），不要碰无关服务。
+
+---
+
+## 第 1 步：必须先向用户确认的问题
+
+开始安装前，向用户简要提问并确认以下 4 项（如果用户已在对话中说明，跳过对应问题）：
+
+1. **部署模式：单机模式还是多机集群模式？**
+   - **单机模式**：只在一台机器安装 `siligod hub`，手机直连这台机器。
+   - **集群模式**：选一台主控机运行 `siligod hub`，其他 Linux / macOS / Windows 机器运行 `siligod node`，通过同一个 `SILIGOD_CLUSTER_SECRET` 汇总到 Hub。
+   - （若为集群）确认：**哪台是 Hub？哪些是 Node？各自的节点名称（`machineId` / `nodeId`）是什么？**
+2. **网络方式：仅局域网，还是使用 Tailscale 远程连接？**
+   - **仅局域网**：使用局域网 IP（如 `192.168.x.x`）。
+   - **Tailscale**：出门 5G / 外部 Wi-Fi 都能加密直连，无需公网 IP 或路由器端口转发。
+3. **（若使用 Tailscale）iPhone 端使用官方 Tailscale App，还是 Shadowrocket（小火箭）自带的 Tailscale？**
+   - **官方 Tailscale App（推荐）**：支持最新协议、打洞直连与最新 DERP，延迟最低。
+   - **Shadowrocket（小火箭）**：自带 Tailscale 版本偏低、协议较旧，容易卡顿；需要确认**是否已有或需要配置兼容旧版协议的自建 DERP 中继**，以及 Tailscale ACL 策略是否允许修改。
+4. **终端复用器：使用 `tmux` 还是 `rmux`？**
+   - **Linux / macOS**：推荐 `tmux`（也可使用 `rmux`）。
+   - **原生 Windows**：必须使用 `rmux`（实验性，推荐改用 WSL2 + `tmux` + Linux 版 `siligod`）。
+
+---
+
+## 第 2 步：环境预检
 
 在目标机器执行：
 
 ```bash
 uname -s -m
-command -v tmux && tmux -V || echo "tmux not installed"
-command -v rmux && rmux --version || echo "rmux not installed"
-command -v tailscale && tailscale ip -4 || echo "tailscale not installed / not logged in"
+command -v tmux && tmux -V || echo "tmux: not installed"
+command -v rmux && rmux --version || echo "rmux: not installed"
+command -v tailscale && tailscale ip -4 || echo "tailscale: not installed / not logged in"
 ls -la ~/.local/bin/siligod ~/.config/siligod/env 2>/dev/null || true
 ```
 
-确认项：
-- 系统支持 Linux / macOS（`amd64` / `arm64`）以及原生 Windows（`amd64`，实验性）。
-- **必须安装 `tmux` 或 `rmux` 其中之一**（否则 `siligod` 无法接管/发现终端会话）：
-  - **Linux / macOS**：优先用 `tmux`（`sudo apt install tmux` / `sudo dnf install tmux` / `brew install tmux`）；也可用 `rmux`。
-  - **原生 Windows**：必须安装 `rmux`（`cargo install rmux --locked`，详见 <https://github.com/Helvesec/rmux>），或改用 **WSL2 + `tmux` + Linux 版 `siligod`**。
-  - 若使用 `rmux`，可通过 `--mux rmux` 或在 `~/.config/siligod/env` 中设置 `SILIGOD_MUX=rmux` 显式指定（默认 `auto` 会在 Linux/macOS 优先找 `tmux`，在 Windows 优先找 `rmux`）。
-- 如需跨网远程访问，确认已安装并登录 `tailscale`（获取本机 `100.x.x.x`）。
+若 `tmux` 和 `rmux` **都未安装**，按系统先装一个：
+- **Ubuntu / Debian**：`sudo apt install -y tmux`
+- **Fedora / RHEL**：`sudo dnf install -y tmux`
+- **macOS**：`brew install tmux`
+- **Windows（或想用 `rmux`）**：`cargo install rmux --locked`（仓库：<https://github.com/Helvesec/rmux>）
 
 ---
 
-## 2. 安装或升级 `siligod`
+## 第 3 步：安装或升级 `siligod`
 
-### 方式 A：安装最新正式版（推荐）
+### 方式 A：预构建静态包（推荐，Linux / macOS）
 
 ```bash
+# 最新正式版（自动校验 SHA256）
 curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash
+
+# 或指定版本（如 v0.2.0）
+curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.2.0
+
 ~/.local/bin/siligod version
 ```
 
-安装指定版本（如 `v0.2.0`）：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version v0.2.0
-```
-
-安装滚动 `nightly` 版：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/fingergohappy/siligod/main/install.sh | bash -s -- --version nightly
-```
-
-### 方式 B：源码编译安装（开发机 / 内网无法访问 GitHub Releases 时）
+### 方式 B：源码编译（内网 / 需要最新 `main` 提交时）
 
 ```bash
 git clone https://github.com/fingergohappy/siligod.git
@@ -77,27 +85,30 @@ mv ~/.local/bin/siligod.new ~/.local/bin/siligod
 ~/.local/bin/siligod version
 ```
 
-确保 `~/.local/bin` 在 `PATH` 中；若不在，提示用户加入 `~/.zshrc` 或 `~/.bashrc`。
+> 集群模式下，**Hub 与所有远端 Node 建议同步保持同一版本（推荐 `v0.2.0` 及以上）**，以确保 `bootId` 重启检测和结构化 `quotas`（`5h` / `7d`）全部生效。
 
 ---
 
-## 3. 配置并启动主控 `siligod hub`
+## 第 4 步：配置并启动服务
 
-1. 创建 `~/.config/siligod/env`（若已存在，请先备份或只按需增量修改）：
+### A. 主控机（`siligod hub`）
+
+创建 `~/.config/siligod/env`（若已存在请增量修改，不要直接覆盖丢失原有密钥）：
 
 ```bash
 mkdir -p ~/.config/siligod && chmod 700 ~/.config/siligod
 cat > ~/.config/siligod/env <<'EOF'
+# 局域网 / Tailscale 通用监听地址（避免开机自启时 tailscale0 未就绪绑定失败）
 SILIGOD_LISTEN=0.0.0.0:7392
 SILIGOD_TOKEN=<请替换为强密码>
-SILIGOD_MACHINE_ID=<本机标识，如 linux-hub>
+SILIGOD_MACHINE_ID=<主控机名，如 linux-hub>
 
-# 可选：终端复用器后端（auto | tmux | rmux），默认 auto（Unix 优先 tmux，Windows 优先 rmux）
+# 终端复用器：auto | tmux | rmux（默认 auto：Unix 优先 tmux，Windows 优先 rmux）
 # SILIGOD_MUX=tmux
 # SILIGOD_MUX_BIN=/path/to/rmux
 
-# 可选：多机集群共享密钥（要接入 siligod node 时必填）
-# SILIGOD_CLUSTER_SECRET=<随机生成的长密钥>
+# 集群模式必填：随机生成的长密钥（所有 Node 必须与此完全一致）
+# SILIGOD_CLUSTER_SECRET=<随机集群密钥>
 
 # 可选：无状态 Cloudflare Push Relay（锁屏审批推送 & 灵动岛）
 # SILIGOD_PUSH_RELAY_URL=https://your-relay.workers.dev
@@ -106,7 +117,65 @@ EOF
 chmod 600 ~/.config/siligod/env
 ```
 
-2. 若 Linux 开启了防火墙，仅在 `tailscale0` 接口放行 `7392/tcp`：
+安装并启动用户服务：
+
+```bash
+siligod service install --hub
+siligod service status --hub
+curl -sS http://127.0.0.1:7392/v1/health
+```
+
+### B. 远端工作节点（仅集群模式：`siligod node`）
+
+在每台远端机器上创建 `~/.config/siligod/env`：
+
+```bash
+mkdir -p ~/.config/siligod && chmod 700 ~/.config/siligod
+cat > ~/.config/siligod/env <<'EOF'
+# 局域网填 Hub 局域网 IP；Tailscale 填 Hub 的 100.x.x.x
+SILIGOD_HUB_URL=ws://<HUB_IP>:7392/ws/node
+SILIGOD_NODE_ID=<远端节点名，如 mac-mini>
+SILIGOD_CLUSTER_SECRET=<与 Hub 完全相同的集群密钥>
+
+# 若远端使用 rmux（例如 Windows），显式指定或保持 auto
+# SILIGOD_MUX=rmux
+EOF
+chmod 600 ~/.config/siligod/env
+
+siligod service install --node
+siligod service status --node
+```
+
+升级已有二进制后重启服务：
+
+```bash
+siligod service restart --hub   # 主控机
+siligod service restart --node  # 远端节点
+```
+
+---
+
+## 第 5 步：Tailscale、ACL 策略与中继（DERP）配置
+
+仅当用户在第 1 步确认**使用 Tailscale** 时执行本节。
+
+### 5.1 安装并登录 Tailscale
+
+在 Hub 机、所有 Node 机、以及 iPhone 上安装 Tailscale 并登录同一账号：
+- **Linux**：`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`
+- **macOS**：App Store 安装或 `brew install --cask tailscale`
+- **iOS**：App Store 安装 **Tailscale**（优先推荐官方 App）
+
+获取 Hub 的 Tailscale IPv4：
+
+```bash
+tailscale ip -4
+# 示例：100.64.0.10
+```
+
+### 5.2 宿主机防火墙放行 `tailscale0:7392`
+
+保持 `SILIGOD_LISTEN=0.0.0.0:7392`，只在 `tailscale0` 接口放行 `7392/tcp`：
 
 ```bash
 # Ubuntu / Debian (ufw)
@@ -117,89 +186,42 @@ sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent
 sudo firewall-cmd --reload
 ```
 
-3. 安装并启动开机自启用户服务：
+> 如需 MagicDNS HTTPS：在 Tailscale 控制台开启 MagicDNS + HTTPS Certificates，让 Hub 仅监听 `127.0.0.1:7392`，再运行 `tailscale serve --bg --https=7392 http://127.0.0.1:7392`。
 
-```bash
-siligod service install --hub
-siligod service status --hub
+### 5.3 Tailscale ACL 访问策略配置
+
+进入 Tailscale Admin Console → **Access Controls**。默认全通策略即可工作；如需**最小权限**只允许手机/节点访问 `siligod` 的 `7392` 端口，可参考以下策略（按需替换 tag/用户组）：
+
+```json
+{
+  "tagOwners": {
+    "tag:siligo-hub": ["autogroup:admin"],
+    "tag:siligo-node": ["autogroup:admin"]
+  },
+  "acls": [
+    // 允许管理员设备（含 iPhone）访问 Hub 的 7392 端口
+    {
+      "action": "accept",
+      "src": ["autogroup:admin"],
+      "dst": ["tag:siligo-hub:7392"]
+    },
+    // 集群模式：允许远端 Node 连接 Hub 的 /ws/node（7392）
+    {
+      "action": "accept",
+      "src": ["tag:siligo-node"],
+      "dst": ["tag:siligo-hub:7392"]
+    }
+  ]
+}
 ```
 
-4. 验证服务健康检查：
+### 5.4 卡顿优化与自建中继（DERP）配置
 
-```bash
-curl -sS http://127.0.0.1:7392/v1/health
-```
+如果用户在手机上使用 **Shadowrocket（小火箭）自带的 Tailscale** 出现连接慢、列表转圈或真终端掉帧：
 
-如果返回 HTTP 200 JSON，即可告知用户在 **SiliGo iOS** 中填写：
-- **服务器地址**：`<Tailscale IPv4>` 或局域网 IP（可省略 `http://` 与 `:7392`）
-- **访问密码**：`SILIGOD_TOKEN`
-
----
-
-## 4. 接入远端工作节点 `siligod node`
-
-在另一台 Linux 或 macOS 机器上按第 2 步装好 `siligod` 后，创建 `~/.config/siligod/env`（使用与 Hub **完全相同**的 `SILIGOD_CLUSTER_SECRET`）：
-
-```bash
-mkdir -p ~/.config/siligod && chmod 700 ~/.config/siligod
-cat > ~/.config/siligod/env <<'EOF'
-SILIGOD_HUB_URL=ws://<HUB_TAILSCALE_IP>:7392/ws/node
-SILIGOD_NODE_ID=<远端节点名，如 mac-mini>
-SILIGOD_CLUSTER_SECRET=<与 Hub 相同的集群密钥>
-EOF
-chmod 600 ~/.config/siligod/env
-
-siligod service install --node
-siligod service status --node
-```
-
-升级已有的 `siligod node` 或 `siligod hub` 后，务必重启服务：
-
-```bash
-# Hub 机器
-siligod service restart --hub
-
-# Node 机器
-siligod service restart --node
-```
-
-> 升级提示：从 `v0.2.0` 起，Hub 和 Node 之间支持 `bootId` 重启检测（防 tmux pane ID 复用继承旧元数据）以及结构化 `quotas`（`5h`/`7d` + `resetIn`）。建议 **Hub 与所有远端 Node 同步升级到 `v0.2.0` 及以上**。
-
----
-
-## 5. 可选：安装隔离的 Agent Hook
-
-如果需要更即时的审批/状态事件回调，可为本机安装的 Agent 安装隔离 Hook：
-
-```bash
-siligod setup --provider all
-```
-
----
-
-## 6. 连接卡顿优化与提速指南（小火箭 / 旧版 Tailscale）
-
-### 为什么会卡？
-
-如果用户在 iPhone 上使用 **Shadowrocket（小火箭）自带的 Tailscale 功能** 连接 `siligod`，可能会出现：
-- 首次连接慢、刷新列表转圈；
-- 实时终端流卡顿、掉帧、断线重连频繁；
-- 实际延迟高达几百毫秒甚至上秒。
-
-**常见原因**：
-1. **小火箭自带的 Tailscale 客户端版本偏低**：使用的协议较旧，无法与最新版的官方 DERP 中继或部分打洞特性良好兼容。
-2. **没有打洞直连，被迫走高延迟的官方海外 DERP 中继**（尤其是跨运营商 / 移动网络场景）。
-
-### 提速方案（按推荐优先级）
-
-#### 方案一（最推荐）：改用官方 Tailscale iOS App
-- 在 App Store 安装最新版官方 **Tailscale** 客户端并登录同一账号。
-- 优点：支持最新 Tailscale 协议、更好的 NAT 打洞直连能力、以及最新的 DERP 协议，开箱即可获得最低延迟。
-
-#### 方案二：必须用小火箭时，走中继服务器上搭建的「兼容旧版协议」DERP
-如果用户因代理分流等原因必须继续使用 Shadowrocket（小火箭）内置的 Tailscale：
-- 需要在自己可控的**低延迟中继服务器**（如国内/就近 VPS）上搭建一个**兼容旧版 Tailscale 协议的 DERP 服务器**（而不是仅依赖新版官方 DERP）。
-- 然后在 Tailscale Admin Console → **Access Controls (ACL)** 的 `derpMap` 中配置该自定义 DERP 节点（示例占位，请替换为实际自建服务器地址与端口）：
+- **根因**：小火箭内置的 Tailscale 客户端版本偏低，协议较旧，兼容性与打洞能力弱于官方最新版，容易被迫绕行高延迟的官方海外 DERP 中继。
+- **方案一（最推荐）**：改用 App Store 的**官方 Tailscale iOS App**，协议最新、打洞率更高、延迟最低。
+- **方案二（必须使用小火箭时）**：在中继服务器上搭建**兼容旧版 Tailscale 协议的 DERP 服务器**（注意使用低延迟就近服务器），并在 Tailscale Admin Console → **Access Controls** 的 `derpMap` 中加入该节点：
 
 ```json
 {
@@ -225,47 +247,48 @@ siligod setup --provider all
 }
 ```
 
-- 如需避免与小火箭同时抢占 VPN，可只保留一个 Tailscale 入口，确认路由表和 DNS 正常指向 `100.64.0.0/10`。
-- 若中继服务器已由运维/老大提前搭好兼容旧版协议的 DERP，只需确认客户端已下发该 `derpMap` 并实际命中对应 Region 即可。
+- 如需避免抢占 VPN，请只保留一个 Tailscale 入口，确保 `100.64.0.0/10` 路由正常。
+- 若使用 `OmitDefaultRegions: true`，仅在确认自建 DERP 稳定且所有节点都能连通时开启；一般推荐保持 `false` 作为兜底。
 
-### 如何验证当前是否卡在 DERP（排查命令）
+### 5.5 实测链路与延迟
 
 在 Hub 或 Node 机器上执行：
 
 ```bash
-# 查看各节点连接方式（direct 表示直连，relay "xxx" 表示走了中继）
+# 查看是直连 (direct) 还是走中继 (relay "xxx")
 tailscale status
 
-# 实测到目标机器/手机的真实 RTT 与是否直连
+# 实测到手机/对端节点的 RTT
 tailscale ping -c 5 <对端Tailscale_IP>
 
-# 查看本机到各 DERP 区域的延迟排行
+# 查看各 DERP 区域延迟排行
 tailscale netcheck
 ```
 
-判读标准：
-- **`direct`** 且 RTT 几十毫秒内：最优状态，无需调整。
-- **`via DERP(<官方海外区域>)`** 且 RTT > 150–300ms：说明被迫走了高延迟中继；按上面的「方案一（换官方 Tailscale App）」或「方案二（启用就近的旧协议兼容自建 DERP）」优化后，重新 `tailscale ping` 确认是否降到低延迟。
+- 命中 **`direct`** 或**就近自建 `relay`** 且 RTT 较低（通常几十毫秒）：正常。
+- 命中 **官方海外 DERP** 且 RTT > 150–300ms：提示用户切换官方 Tailscale App，或检查是否已下发并命中兼容旧协议的自建 DERP 节点。
 
 ---
 
-## 7. 常见故障速查
+## 第 6 步：常见故障排查
 
 | 现象 | 排查与处理 |
 | :--- | :--- |
-| 手机连不上 `siligod hub` | 查 `siligod service status --hub`、`curl http://127.0.0.1:7392/v1/health`、`SILIGOD_LISTEN` 是否为 `0.0.0.0:7392`、防火墙是否放行 `tailscale0:7392` |
-| 远端 `node` 离线 / 没有上报 `quotas` | 在远端执行 `siligod version` 确认是否为 `v0.2.0+`，检查 `SILIGOD_HUB_URL` 与 `SILIGOD_CLUSTER_SECRET` 是否与 Hub 一致，执行 `siligod service restart --node` |
-| 升级后 `/v1/bootstrap` 仍看得到旧会话 | 确认 Hub 已重启并运行新版；Hub 会按 `boot_id` 和在线状态过滤/清理过期会话 |
-| 手机端打开终端流很卡 | 按第 6 节检查 `tailscale status` / `tailscale ping`，优先切官方 Tailscale 或启用兼容旧协议的就近 DERP 中继 |
-| 服务日志排查 | Linux：`journalctl --user -u siligod -n 50 --no-pager`；macOS：查看 LaunchAgent 对应日志路径 |
+| 手机连不上 Hub | 查 `siligod service status --hub`、`curl http://127.0.0.1:7392/v1/health`、`SILIGOD_LISTEN` 是否为 `0.0.0.0:7392`、防火墙是否放行 `tailscale0:7392` |
+| 找不到任何会话 | 查是否安装了 `tmux` 或 `rmux`，且 Agent 会话确实运行在对应复用器内；必要时设置 `SILIGOD_MUX=tmux` 或 `rmux` |
+| 远端 `node` 离线 / 不上报 `quotas` | 查远端 `siligod version`（需 `v0.2.0+`）、`SILIGOD_HUB_URL` 与 `SILIGOD_CLUSTER_SECRET` 是否与 Hub 一致、是否执行了 `siligod service restart --node` |
+| 终端流卡顿、掉帧 | 按第 5.5 节跑 `tailscale status` / `tailscale ping` / `tailscale netcheck`，按第 5.4 节切换官方 Tailscale 或启用兼容旧协议的自建 DERP |
+| 查看服务日志 | Linux：`journalctl --user -u siligod -n 50 --no-pager`；macOS：检查 LaunchAgent 对应日志 |
 
 ---
 
-## 8. 交付确认清单
+## 第 7 步：交付确认清单
 
-向用户汇报完成前，请逐项确认：
-- [ ] `siligod version` 显示预期版本（推荐 `v0.2.0` 及以上）
-- [ ] `siligod service status --hub`（或 `--node`）处于运行中
+向用户汇报结果前确认：
+- [ ] 已明确记录部署模式（单机 / 集群）、复用器（`tmux` / `rmux`）、网络方式（局域网 / Tailscale）
+- [ ] `siligod version` 符合预期（推荐 `v0.2.0+`）
+- [ ] `siligod service status --hub`（及集群下各 `--node`）为运行中
 - [ ] Hub 本机 `curl -sS http://127.0.0.1:7392/v1/health` 返回正常 JSON
-- [ ] 若涉及远端节点，Hub 的 `/v1/bootstrap` 中该节点 `online: true`
-- [ ] 若用户反馈卡顿，已给出 `tailscale status` / `tailscale ping` 实测结果与提速建议（官方 Tailscale 或兼容旧协议的自建 DERP）
+- [ ] 集群模式下各远端节点在 Hub 的 `/v1/bootstrap` 中显示 `online: true`
+- [ ] Tailscale 场景已附上 `tailscale status` / `tailscale ping` 实测结果（以及必要的 ACL / 自建 DERP 提示）
+- [ ] 已告知用户在 SiliGo iOS 中填写的服务器地址（提示不要把密码写入公开记录）
