@@ -24,9 +24,10 @@ var (
 		Comm:       regexp.MustCompile(`(?i)^(?:agy|antigravity)$`),
 		Args:       regexp.MustCompile(`(?i)(?:^|[/\s])(?:agy|antigravity)(?:\s|$)|antigravity-cli`),
 	}
-	agyEffortOrder   = []string{"low", "medium", "high", "xhigh", "max"}
-	agyEffortSuffix  = regexp.MustCompile(`(?i)^(.+?)\s*\((low|medium|high|xhigh|max)\)$`)
-	agyModelLineRe   = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]{2,})(?:\t+|\s{2,})(.+)$`)
+	agyEffortOrder    = []string{"low", "medium", "high", "xhigh", "max"}
+	agyEffortSuffix   = regexp.MustCompile(`(?i)^(.+?)\s*\((low|medium|high|xhigh|max)\)$`)
+	agyOrchestratorRe = regexp.MustCompile(`(?i)^orchestrator\s*\(([^)]+)\)$`)
+	agyModelLineRe    = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]{2,})(?:\t+|\s{2,})(.+)$`)
 	agyModelSetToRe  = regexp.MustCompile(`(?i)Model set to\s+(.+)$`)
 	agyTranscriptMod = regexp.MustCompile(`"model"\s*:\s*"([^"]+)"`)
 	agyAnsiRe        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
@@ -403,7 +404,7 @@ func (p *Provider) InspectModelState(ctx context.Context, _, screenTail, transcr
 		SupportsModelSwitch: len(fams) > 0,
 	}
 
-	query := detectModelFromScreen(screenTail)
+	query := detectModelFromScreenWithCatalog(screenTail, raw)
 	if query == "" && transcriptPath != "" {
 		query = readLastModelFromTranscript(transcriptPath)
 	}
@@ -422,6 +423,10 @@ func (p *Provider) InspectModelState(ctx context.Context, _, screenTail, transcr
 }
 
 func detectModelFromScreen(screen string) string {
+	return detectModelFromScreenWithCatalog(screen, nil)
+}
+
+func detectModelFromScreenWithCatalog(screen string, raw []rawAgyModel) string {
 	clean := agyAnsiRe.ReplaceAllString(screen, "")
 	lines := strings.Split(clean, "\n")
 	checked := 0
@@ -437,8 +442,15 @@ func detectModelFromScreen(screen string) string {
 		head := strings.TrimSpace(strings.Split(strings.ReplaceAll(line, "│", "|"), "|")[0])
 		head = strings.TrimPrefix(head, "●")
 		head = strings.TrimSpace(head)
-		if agyEffortSuffix.MatchString(head) {
+		if agyEffortSuffix.MatchString(head) || agyOrchestratorRe.MatchString(head) {
 			return head
+		}
+		if head != "" {
+			for _, r := range raw {
+				if strings.EqualFold(r.Label, head) {
+					return r.Label
+				}
+			}
 		}
 	}
 	return ""
@@ -507,6 +519,21 @@ func matchAgyQuery(query string, raw []rawAgyModel, fams []provider.ModelFamilyO
 				snap.AvailableEfforts = f.Efforts
 				return
 			}
+		}
+		return
+	}
+	if m := agyOrchestratorRe.FindStringSubmatch(query); len(m) == 2 {
+		variant := strings.ToLower(strings.TrimSpace(m[1]))
+		snap.CurrentModelLabel = strings.TrimSpace(query)
+		snap.CurrentEffort = ""
+		snap.AvailableEfforts = []string{}
+		switch variant {
+		case "neon":
+			snap.CurrentModelID = "gemini-pro-orchestrator-neon"
+			snap.CurrentFamilyID = "gemini-pro-orchestrator-neon"
+		case "carbon":
+			snap.CurrentModelID = "gemini-pro-orchestrator"
+			snap.CurrentFamilyID = "gemini-pro-orchestrator"
 		}
 	}
 }

@@ -486,6 +486,8 @@ func (h *Hub) SyncLocalPanes(ctx context.Context) error {
 						}
 						if ms.CurrentEffort != "" {
 							sess.Effort = ms.CurrentEffort
+						} else if ms.CurrentModelLabel != "" && !ms.SupportsEffortSwitch {
+							sess.Effort = ""
 						}
 					}
 				}
@@ -757,6 +759,8 @@ func (h *Hub) SyncRemoteNode(ctx context.Context, nodeID string) error {
 		}
 		if d.Effort != "" {
 			sess.Effort = d.Effort
+		} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(d.ModelLabel)), "orchestrator") {
+			sess.Effort = ""
 		}
 
 		statusChanged, becameIdle, bgChanged := false, false, false

@@ -514,3 +514,84 @@ func TestAgyPollTranscriptPendingRunningStepsAndRewrites(t *testing.T) {
 		}
 	})
 }
+
+func TestInspectModelStateOrchestratorPriority(t *testing.T) {
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "transcript.jsonl")
+	content := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-helium-high","content":"done"}` + "\n"
+	if err := os.WriteFile(tp, []byte(content), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	raw := []rawAgyModel{
+		{ID: "gemini-helium-high", Label: "Gemini Helium (High)"},
+		{ID: "gemini-helium-medium", Label: "Gemini Helium (Medium)"},
+		{ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"},
+		{ID: "gemini-pro-orchestrator-neon", Label: "Orchestrator (Neon)"},
+		{ID: "gemini-pro-orchestrator", Label: "Orchestrator (Carbon)"},
+	}
+	makeProvider := func() *Provider {
+		p := New()
+		p.catalogRaw = raw
+		p.catalogFams = GroupAgyModels(raw)
+		p.catalogAt = time.Now()
+		return p
+	}
+
+	t.Run("status bar Orchestrator (Neon) overrides transcript gemini-helium-high", func(t *testing.T) {
+		p := makeProvider()
+		screen := "Orchestrator (Neon) │ ctx ███░░░░░ 41% (434k/1M) │ 5h ████████ 98% (4h33m) │ week ████████ 94% (6d5h)"
+		snap, err := p.InspectModelState(context.Background(), "%4", screen, tp, nil)
+		if err != nil {
+			t.Fatalf("InspectModelState: %v", err)
+		}
+		if snap.CurrentModelID != "gemini-pro-orchestrator-neon" || snap.CurrentModelLabel != "Orchestrator (Neon)" {
+			t.Fatalf("expected Orchestrator (Neon), got id=%q label=%q", snap.CurrentModelID, snap.CurrentModelLabel)
+		}
+		if snap.CurrentEffort != "" || snap.SupportsEffortSwitch || len(snap.AvailableEfforts) != 0 {
+			t.Fatalf("expected no effort switch for Orchestrator (Neon), got effort=%q supports=%v avail=%v", snap.CurrentEffort, snap.SupportsEffortSwitch, snap.AvailableEfforts)
+		}
+	})
+
+	t.Run("status bar Orchestrator (Carbon) overrides transcript gemini-helium-high", func(t *testing.T) {
+		p := makeProvider()
+		screen := "Orchestrator (Carbon) │ ctx ██░░░░░░ 25% │ 5h ████████ 95%"
+		snap, err := p.InspectModelState(context.Background(), "%5", screen, tp, nil)
+		if err != nil {
+			t.Fatalf("InspectModelState: %v", err)
+		}
+		if snap.CurrentModelID != "gemini-pro-orchestrator" || snap.CurrentModelLabel != "Orchestrator (Carbon)" {
+			t.Fatalf("expected Orchestrator (Carbon), got id=%q label=%q", snap.CurrentModelID, snap.CurrentModelLabel)
+		}
+		if snap.CurrentEffort != "" || snap.SupportsEffortSwitch || len(snap.AvailableEfforts) != 0 {
+			t.Fatalf("expected no effort switch for Orchestrator (Carbon), got effort=%q supports=%v avail=%v", snap.CurrentEffort, snap.SupportsEffortSwitch, snap.AvailableEfforts)
+		}
+	})
+
+	t.Run("non-Orchestrator status bar still parses model and effort", func(t *testing.T) {
+		p := makeProvider()
+		screen := "Gemini Helium (Medium) │ ctx ██░░░░░░ 21% (224k/1M) │ 5h ████████ 96%"
+		snap, err := p.InspectModelState(context.Background(), "%8", screen, tp, nil)
+		if err != nil {
+			t.Fatalf("InspectModelState: %v", err)
+		}
+		if snap.CurrentModelID != "gemini-helium-medium" || snap.CurrentModelLabel != "Gemini Helium (Medium)" {
+			t.Fatalf("expected Gemini Helium (Medium), got id=%q label=%q", snap.CurrentModelID, snap.CurrentModelLabel)
+		}
+		if snap.CurrentEffort != "medium" || !snap.SupportsEffortSwitch {
+			t.Fatalf("expected effort=medium and SupportsEffortSwitch=true, got effort=%q supports=%v", snap.CurrentEffort, snap.SupportsEffortSwitch)
+		}
+	})
+
+	t.Run("fallback to transcript model when status bar has no model", func(t *testing.T) {
+		p := makeProvider()
+		screen := "plain output without status bar"
+		snap, err := p.InspectModelState(context.Background(), "%9", screen, tp, nil)
+		if err != nil {
+			t.Fatalf("InspectModelState: %v", err)
+		}
+		if snap.CurrentModelID != "gemini-helium-high" || snap.CurrentModelLabel != "Gemini Helium (High)" || snap.CurrentEffort != "high" {
+			t.Fatalf("expected fallback to gemini-helium-high, got id=%q label=%q effort=%q", snap.CurrentModelID, snap.CurrentModelLabel, snap.CurrentEffort)
+		}
+	})
+}
