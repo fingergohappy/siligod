@@ -1,6 +1,6 @@
 # siligod
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** · [宣传主页](https://fingergohappy.github.io/siligod/) · [App Store](https://apps.apple.com/app/id6849102298)
 
 [![Release](https://img.shields.io/github/v/release/fingergohappy/siligod?include_prereleases&style=flat-square)](https://github.com/fingergohappy/siligod/releases)
 [![Build & Release](https://img.shields.io/github/actions/workflow/status/fingergohappy/siligod/release.yml?style=flat-square&label=build%20%26%20release)](https://github.com/fingergohappy/siligod/actions/workflows/release.yml)
