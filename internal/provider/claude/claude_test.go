@@ -85,3 +85,127 @@ func TestClaudeStopReasonAndAskUserQuestionHook(t *testing.T) {
 		t.Fatalf("unexpected AskUserQuestion hook: %+v", ev)
 	}
 }
+
+func TestInspectModelStateDynamicCatalog(t *testing.T) {
+	cfgDir := t.TempDir()
+	catDir := filepath.Join(cfgDir, "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatalf("mkdir catalog: %v", err)
+	}
+
+	// Older cache file (must lose to newer fetchedAt).
+	older := `{"fetchedAt":1000,"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","short_name":"Opus","section":"main","runtime":{"family":"opus","effort_levels":["low","high"],"default_effort":"high"}}]}}}`
+	if err := os.WriteFile(filepath.Join(catDir, "old-cc.json"), []byte(older), 0o600); err != nil {
+		t.Fatalf("write old catalog: %v", err)
+	}
+
+	// Badges file must be skipped even with huge fetchedAt.
+	badges := `{"fetchedAt":999999,"catalog":{"config":{"models":[{"id":"claude-bad-1","name":"Bad 1","section":"main"}]}}}`
+	if err := os.WriteFile(filepath.Join(catDir, "new-cc.badges.json"), []byte(badges), 0o600); err != nil {
+		t.Fatalf("write badges: %v", err)
+	}
+
+	// Live newest catalog matching Claude Code 2.1.354 structure.
+	live := `{
+		"fetchedAt": 2000,
+		"catalog": {
+			"config": {
+				"models": [
+					{"id":"claude-opus-5-6","name":"Opus 5.6","short_name":"Opus","section":"main","description":"For complex work","runtime":{"family":"opus","effort_levels":["low","medium","high","xhigh","max"],"default_effort":"medium"}},
+					{"id":"claude-fable-5-2","name":"Fable 5.2","short_name":"Fable","section":"main","description":"For toughest challenges","runtime":{"family":"fable","effort_levels":["low","medium","high","xhigh","max"],"default_effort":"medium"}},
+					{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","short_name":"Sonnet","section":"main","description":"Most efficient","runtime":{"family":"sonnet","effort_levels":["low","medium","high","xhigh","max"],"default_effort":"medium"}},
+					{"id":"claude-haiku-5-5","name":"Haiku 5.5","short_name":"Haiku","section":"main","description":"Fastest","runtime":{"family":"haiku","effort_levels":["low","medium","high","xhigh","max"],"default_effort":"medium"}},
+					{"id":"claude-opus-5-5","name":"Opus 5.5","short_name":"Opus","section":"overflow","runtime":{"family":"opus"}},
+					{"id":"claude-sonnet-4-6","name":"Sonnet 4.6","short_name":"Sonnet","section":"deprecated","disabled":true,"runtime":{"family":"sonnet"}}
+				]
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(catDir, "live-cc.json"), []byte(live), 0o600); err != nil {
+		t.Fatalf("write live catalog: %v", err)
+	}
+
+	p := New()
+	env := provider.EnvMap{"CLAUDE_CONFIG_DIR": cfgDir}
+
+	cases := []struct {
+		name       string
+		screen     string
+		wantFamily string
+		wantEffort string
+	}{
+		{"fable status bar", "~/app | main | Fable 5.2/high | ctx 27% | 7d 94%/5d23h", "fable", "high"},
+		{"opus status bar", "~/app | main | Opus 5.6/high | ctx 40%", "opus", "high"},
+		{"sonnet status bar", "~/app | main | Sonnet 5.6/xhigh | ctx 12%", "sonnet", "xhigh"},
+		{"haiku status bar", "~/app | main | Haiku 5.5/medium | ctx 5%", "haiku", "medium"},
+		{"fable banner", "Fable 5.2 with high effort · Claude Team", "fable", "high"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, err := p.InspectModelState(t.Context(), "%1", tc.screen, "", env)
+			if err != nil {
+				t.Fatalf("InspectModelState: %v", err)
+			}
+			if len(snap.Models) != 5 {
+				t.Fatalf("expected 4 main models + default (5), got %d: %+v", len(snap.Models), snap.Models)
+			}
+			wantIDs := []string{"opus", "fable", "sonnet", "haiku", "default"}
+			wantLabels := []string{"Claude Opus 5.6", "Claude Fable 5.2", "Claude Sonnet 5.6", "Claude Haiku 5.5", "Default（账号默认）"}
+			for i := range wantIDs {
+				if snap.Models[i].ID != wantIDs[i] || snap.Models[i].Label != wantLabels[i] {
+					t.Fatalf("model[%d] = (%q, %q), want (%q, %q)", i, snap.Models[i].ID, snap.Models[i].Label, wantIDs[i], wantLabels[i])
+				}
+			}
+			if snap.CurrentFamilyID != tc.wantFamily || snap.CurrentEffort != tc.wantEffort {
+				t.Fatalf("got family=%q effort=%q, want family=%q effort=%q", snap.CurrentFamilyID, snap.CurrentEffort, tc.wantFamily, tc.wantEffort)
+			}
+		})
+	}
+
+	// Transcript fallback for Fable 5.2.
+	tp := filepath.Join(cfgDir, "projects", "p1", "sess.jsonl")
+	_ = os.MkdirAll(filepath.Dir(tp), 0o755)
+	_ = os.WriteFile(tp, []byte(`{"model":"claude-fable-5-2"}`+"\n"), 0o600)
+	snap, err := p.InspectModelState(t.Context(), "%1", "plain output", tp, env)
+	if err != nil {
+		t.Fatalf("InspectModelState transcript: %v", err)
+	}
+	if snap.CurrentFamilyID != "fable" || snap.CurrentModelLabel != "Claude Fable 5.2" {
+		t.Fatalf("expected fable from transcript, got family=%q label=%q", snap.CurrentFamilyID, snap.CurrentModelLabel)
+	}
+}
+
+func TestInspectModelStateSettingsFallbackDeterministic(t *testing.T) {
+	cfgDir := t.TempDir()
+	settings := `{
+		"modelSettings": {
+			"claude-opus-5-5": {},
+			"claude-opus-5-6": {},
+			"claude-fable-5-1": {},
+			"claude-fable-5-2": {},
+			"claude-sonnet-5-5": {},
+			"claude-sonnet-5-6": {},
+			"claude-haiku-5-5": {}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+
+	p := New()
+	env := provider.EnvMap{"CLAUDE_CONFIG_DIR": cfgDir}
+	for i := 0; i < 20; i++ {
+		snap, err := p.InspectModelState(t.Context(), "%1", "", "", env)
+		if err != nil {
+			t.Fatalf("InspectModelState: %v", err)
+		}
+		got := map[string]string{}
+		for _, m := range snap.Models {
+			got[m.ID] = m.Label
+		}
+		if got["opus"] != "Claude Opus 5.6" || got["fable"] != "Claude Fable 5.2" || got["sonnet"] != "Claude Sonnet 5.6" || got["haiku"] != "Claude Haiku 5.5" {
+			t.Fatalf("iter %d: non-deterministic or stale labels: %+v", i, got)
+		}
+	}
+}

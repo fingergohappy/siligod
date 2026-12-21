@@ -69,7 +69,7 @@ var (
 	modelBullet  = regexp.MustCompile(`●\s*([^│|]+)`)
 	quotaTokenRe = regexp.MustCompile(`(?i)(?:^|\s)(?:quota\s*:)?\s*(?:[a-z0-9]+[-_])?(?:5h|weekly|week|7d)\b`)
 	geminiModRe  = regexp.MustCompile(`(?i)\bgemini\b`)
-	thirdPartyRe = regexp.MustCompile(`(?i)\b(?:claude|sonnet|opus|haiku|gpt(?:[- ]?\d[\w.-]*)?|chatgpt|openai|anthropic|o[134](?:[- ]?(?:mini|pro))?|deepseek|kimi|qwen|glm|3p)\b`)
+	thirdPartyRe = regexp.MustCompile(`(?i)\b(?:claude|sonnet|opus|fable|haiku|gpt(?:[- ]?\d[\w.-]*)?|chatgpt|openai|anthropic|o[134](?:[- ]?(?:mini|pro))?|deepseek|kimi|qwen|glm|3p)\b`)
 
 	// RE2-compatible (no lookbehind/lookahead) status bar matchers.
 	ctxMatchRe = regexp.MustCompile(

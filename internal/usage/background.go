@@ -32,7 +32,7 @@ var (
 	bgQualAgentCountRe    = regexp.MustCompile(`(?i)\b(\d+)\s+(?:local|background|running|active)\s+agents?\b`)
 	bgBareAgentCountRe    = regexp.MustCompile(`(?i)\b(\d+)\s+agents?\b`)
 	bgGenericTaskCountRe  = regexp.MustCompile(`(?i)\b(\d+)\s+(?:background|running)\s+tasks?\b`)
-	bgPromptChromeHintRe  = regexp.MustCompile(`(?i)(?:\bctx\s+\d|│|\||↓|shift\+tab|orchestrator|opus|sonnet|haiku|gemini|claude|codex|\bbackground\b|\bsub-?agents?\b|\blocal\s+agents?\b)`)
+	bgPromptChromeHintRe  = regexp.MustCompile(`(?i)(?:\bctx\s+\d|│|\||↓|shift\+tab|orchestrator|opus|fable|sonnet|haiku|gemini|claude|codex|\bbackground\b|\bsub-?agents?\b|\blocal\s+agents?\b)`)
 )
 
 func isPromptMarkerLine(line string) bool {

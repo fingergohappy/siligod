@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/fingergohappy/siligod/internal/protocol"
@@ -28,9 +29,9 @@ var (
 	claudeValidEffort = []string{"low", "medium", "high", "xhigh", "max", "auto"}
 	claudeObserveEvs  = []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "StopFailure", "SessionEnd"}
 	ourClaudeHookRe   = regexp.MustCompile(`siligod(?:-hook\.sh|\s+hook)['"]?\s+--provider\s+claude(?:\s|$)`)
-	claudeStatusSegRe = regexp.MustCompile(`(?i)^(?:Claude\s+)?(Opus|Sonnet|Haiku)(?:\s+[\d.]+)?(?:\s*\([^)]*\))?(?:\s*/\s*(low|medium|high|xhigh|max|auto))?$`)
-	claudeBannerRe    = regexp.MustCompile(`(?i)(?:Claude\s+)?(Opus|Sonnet|Haiku)(?:\s+[\d.]+)?(?:\s*\([^)]*\))?\s+with\s+(low|medium|high|xhigh|max|auto)\s+effort`)
-	claudeModelKeyRe  = regexp.MustCompile(`(?i)^claude-(opus|sonnet|haiku)-(\d+)-(\d+)`)
+	claudeStatusSegRe = regexp.MustCompile(`(?i)^(?:Claude\s+)?([a-z][a-z0-9]*)(?:\s+\d+(?:\.\d+)*)?(?:\s*\([^)]*\))?(?:\s*/\s*(low|medium|high|xhigh|max|auto))?$`)
+	claudeBannerRe    = regexp.MustCompile(`(?i)(?:Claude\s+)?([a-z][a-z0-9]*)(?:\s+\d+(?:\.\d+)*)?(?:\s*\([^)]*\))?\s+with\s+(low|medium|high|xhigh|max|auto)\s+effort`)
+	claudeModelKeyRe  = regexp.MustCompile(`(?i)^claude-([a-z]+)-(\d+)(?:-(\d+))?`)
 	claudeTransModRe  = regexp.MustCompile(`(?i)"model"\s*:\s*"(claude-[^"]+)"`)
 	claudeAnsiRe      = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 )
@@ -433,13 +434,291 @@ func (p *Provider) UninstallHook(ctx provider.HookInstallContext) []provider.Hoo
 	return reports
 }
 
+type claudeModelCatalogFile struct {
+	FetchedAt int64 `json:"fetchedAt"`
+	Catalog   struct {
+		Config struct {
+			Models []claudeCatalogModel `json:"models"`
+		} `json:"config"`
+	} `json:"catalog"`
+}
+
+type claudeCatalogModel struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ShortName   string `json:"short_name"`
+	Section     string `json:"section"`
+	Disabled    *bool  `json:"disabled"`
+	Deprecated  *bool  `json:"deprecated"`
+	Description string `json:"description"`
+	Runtime     struct {
+		EffortLevels  []string `json:"effort_levels"`
+		DefaultEffort string   `json:"default_effort"`
+		Family        string   `json:"family"`
+	} `json:"runtime"`
+}
+
+func loadClaudeCatalogModels(cfgDir string) []claudeCatalogModel {
+	if strings.TrimSpace(cfgDir) == "" {
+		return nil
+	}
+	dir := filepath.Join(cfgDir, "cache", "model-catalog")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type candidate struct {
+		fetchedAt int64
+		modUnix   int64
+		models    []claudeCatalogModel
+	}
+	var best *candidate
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, "-cc.json") || strings.HasSuffix(name, ".badges.json") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		var doc claudeModelCatalogFile
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			continue
+		}
+		var modUnix int64
+		if info, ierr := e.Info(); ierr == nil {
+			modUnix = info.ModTime().UnixNano()
+		}
+		cand := &candidate{
+			fetchedAt: doc.FetchedAt,
+			modUnix:   modUnix,
+			models:    doc.Catalog.Config.Models,
+		}
+		if best == nil ||
+			cand.fetchedAt > best.fetchedAt ||
+			(cand.fetchedAt == best.fetchedAt && cand.modUnix > best.modUnix) {
+			best = cand
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	out := make([]claudeCatalogModel, 0, len(best.models))
+	for _, m := range best.models {
+		if m.Section != "main" {
+			continue
+		}
+		if m.Disabled != nil && *m.Disabled {
+			continue
+		}
+		if m.Deprecated != nil && *m.Deprecated {
+			continue
+		}
+		if strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func parseClaudeModelKey(key string) (family string, major, minor int, label string, ok bool) {
+	m := claudeModelKeyRe.FindStringSubmatch(strings.TrimSpace(key))
+	if len(m) < 3 {
+		return "", 0, 0, "", false
+	}
+	family = strings.ToLower(m[1])
+	major, _ = strconv.Atoi(m[2])
+	hasMinor := len(m) >= 4 && m[3] != ""
+	if hasMinor {
+		minor, _ = strconv.Atoi(m[3])
+	}
+	tier := strings.ToUpper(family[:1]) + family[1:]
+	if hasMinor {
+		label = "Claude " + tier + " " + m[2] + "." + m[3]
+	} else {
+		label = "Claude " + tier + " " + m[2]
+	}
+	return family, major, minor, label, true
+}
+
 func prettifyModelKey(key string) string {
-	m := claudeModelKeyRe.FindStringSubmatch(key)
-	if len(m) != 4 {
+	_, _, _, label, ok := parseClaudeModelKey(key)
+	if !ok {
 		return ""
 	}
-	tier := strings.ToUpper(m[1][:1]) + strings.ToLower(m[1][1:])
-	return "Claude " + tier + " " + m[2] + "." + m[3]
+	return label
+}
+
+func buildFamiliesFromCatalog(models []claudeCatalogModel) []provider.ModelFamilyOption {
+	if len(models) == 0 {
+		return nil
+	}
+	famCount := make(map[string]int, len(models))
+	for _, m := range models {
+		fam := strings.ToLower(strings.TrimSpace(m.Runtime.Family))
+		if fam != "" {
+			famCount[fam]++
+		}
+	}
+	out := make([]provider.ModelFamilyOption, 0, len(models)+1)
+	for _, m := range models {
+		fam := strings.ToLower(strings.TrimSpace(m.Runtime.Family))
+		id := strings.TrimSpace(m.ID)
+		if fam != "" && famCount[fam] == 1 {
+			id = fam
+		}
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = prettifyModelKey(m.ID)
+		}
+		if name == "" {
+			name = m.ID
+		}
+		label := name
+		if !strings.HasPrefix(strings.ToLower(label), "claude ") {
+			label = "Claude " + label
+		}
+		short := strings.TrimSpace(m.ShortName)
+		if short == "" {
+			short = name
+		}
+		desc := strings.TrimSpace(m.Description)
+		if desc != "" {
+			desc = desc + "（/model " + id + "）"
+		} else {
+			desc = "/model " + id
+		}
+		efforts := claudeEfforts
+		if len(m.Runtime.EffortLevels) > 0 {
+			efforts = slices.Clone(m.Runtime.EffortLevels)
+		}
+		defEff := strings.ToLower(strings.TrimSpace(m.Runtime.DefaultEffort))
+		if defEff == "" {
+			defEff = "high"
+		}
+		out = append(out, provider.ModelFamilyOption{
+			ID:            id,
+			Label:         label,
+			ShortLabel:    short,
+			Description:   desc,
+			Efforts:       efforts,
+			DefaultEffort: defEff,
+		})
+	}
+	out = append(out, provider.ModelFamilyOption{
+		ID:            "default",
+		Label:         "Default（账号默认）",
+		ShortLabel:    "Default",
+		Description:   "恢复账号默认模型（/model default）",
+		Efforts:       claudeEfforts,
+		DefaultEffort: "high",
+	})
+	return out
+}
+
+func buildFamiliesFromSettings(settings map[string]any) []provider.ModelFamilyOption {
+	type bestVer struct {
+		major int
+		minor int
+		label string
+	}
+	best := map[string]bestVer{
+		"opus":   {label: "Claude Opus"},
+		"sonnet": {label: "Claude Sonnet"},
+		"haiku":  {label: "Claude Haiku"},
+	}
+	if ms, ok := settings["modelSettings"].(map[string]any); ok {
+		for k := range ms {
+			fam, maj, min, lbl, ok := parseClaudeModelKey(k)
+			if !ok {
+				continue
+			}
+			cur, exists := best[fam]
+			if !exists || maj > cur.major || (maj == cur.major && min > cur.minor) || (maj == cur.major && min == cur.minor && lbl < cur.label) {
+				best[fam] = bestVer{major: maj, minor: min, label: lbl}
+			}
+		}
+	}
+
+	preferred := []string{"opus", "fable", "sonnet", "haiku"}
+	seen := make(map[string]bool, len(best))
+	order := make([]string, 0, len(best))
+	for _, fam := range preferred {
+		if _, ok := best[fam]; ok {
+			order = append(order, fam)
+			seen[fam] = true
+		}
+	}
+	var extras []string
+	for fam := range best {
+		if !seen[fam] {
+			extras = append(extras, fam)
+		}
+	}
+	sort.Strings(extras)
+	order = append(order, extras...)
+
+	out := make([]provider.ModelFamilyOption, 0, len(order)+1)
+	for _, fam := range order {
+		efforts := claudeEfforts
+		defEff := "high"
+		desc := "/model " + fam
+		switch fam {
+		case "opus":
+			desc = "深度架构与复杂推理（/model opus）"
+		case "fable":
+			desc = "高难度挑战任务（/model fable）"
+		case "sonnet":
+			desc = "均衡速度与质量（/model sonnet）"
+		case "haiku":
+			efforts = claudeHaikuEffort
+			defEff = "medium"
+			desc = "轻量极速（/model haiku）"
+		}
+		short := strings.ToUpper(fam[:1]) + fam[1:]
+		out = append(out, provider.ModelFamilyOption{
+			ID:            fam,
+			Label:         best[fam].label,
+			ShortLabel:    short,
+			Description:   desc,
+			Efforts:       efforts,
+			DefaultEffort: defEff,
+		})
+	}
+	out = append(out, provider.ModelFamilyOption{
+		ID:            "default",
+		Label:         "Default（账号默认）",
+		ShortLabel:    "Default",
+		Description:   "恢复账号默认模型（/model default）",
+		Efforts:       claudeEfforts,
+		DefaultEffort: "high",
+	})
+	return out
+}
+
+func matchKnownClaudeFamily(token string, families []provider.ModelFamilyOption) string {
+	lt := strings.ToLower(strings.TrimSpace(token))
+	if lt == "" {
+		return ""
+	}
+	for _, f := range families {
+		if f.ID == "default" {
+			continue
+		}
+		if strings.EqualFold(f.ID, lt) || strings.EqualFold(f.ShortLabel, lt) {
+			return f.ID
+		}
+		if strings.HasPrefix(strings.ToLower(f.ID), "claude-"+lt+"-") {
+			return f.ID
+		}
+	}
+	return ""
 }
 
 func (p *Provider) InspectModelState(_ context.Context, _, screenTail, transcriptPath string, env provider.EnvMap) (provider.ModelStateSnapshot, error) {
@@ -449,31 +728,9 @@ func (p *Provider) InspectModelState(_ context.Context, _, screenTail, transcrip
 	}
 	settings := provider.LoadJSONObject(filepath.Join(cfgDir, "settings.json"))
 
-	opusLbl, sonnetLbl, haikuLbl := "Claude Opus", "Claude Sonnet", "Claude Haiku"
-	if ms, ok := settings["modelSettings"].(map[string]any); ok {
-		for k := range ms {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "opus") {
-				if lbl := prettifyModelKey(k); lbl != "" {
-					opusLbl = lbl
-				}
-			} else if strings.Contains(lk, "sonnet") {
-				if lbl := prettifyModelKey(k); lbl != "" {
-					sonnetLbl = lbl
-				}
-			} else if strings.Contains(lk, "haiku") {
-				if lbl := prettifyModelKey(k); lbl != "" {
-					haikuLbl = lbl
-				}
-			}
-		}
-	}
-
-	families := []provider.ModelFamilyOption{
-		{ID: "opus", Label: opusLbl, ShortLabel: "Opus", Description: "深度架构与复杂推理（/model opus）", Efforts: claudeEfforts, DefaultEffort: "high"},
-		{ID: "sonnet", Label: sonnetLbl, ShortLabel: "Sonnet", Description: "均衡速度与质量（/model sonnet）", Efforts: claudeEfforts, DefaultEffort: "high"},
-		{ID: "haiku", Label: haikuLbl, ShortLabel: "Haiku", Description: "轻量极速（/model haiku）", Efforts: claudeHaikuEffort, DefaultEffort: "medium"},
-		{ID: "default", Label: "Default（账号默认）", ShortLabel: "Default", Description: "恢复账号默认模型（/model default）", Efforts: claudeEfforts, DefaultEffort: "high"},
+	families := buildFamiliesFromCatalog(loadClaudeCatalogModels(cfgDir))
+	if len(families) == 0 {
+		families = buildFamiliesFromSettings(settings)
 	}
 
 	snap := provider.ModelStateSnapshot{
@@ -494,19 +751,23 @@ func (p *Provider) InspectModelState(_ context.Context, _, screenTail, transcrip
 		}
 		checked++
 		if m := claudeBannerRe.FindStringSubmatch(l); len(m) == 3 {
-			snap.CurrentFamilyID = strings.ToLower(m[1])
-			snap.CurrentEffort = strings.ToLower(m[2])
-			break
+			if famID := matchKnownClaudeFamily(m[1], families); famID != "" {
+				snap.CurrentFamilyID = famID
+				snap.CurrentEffort = strings.ToLower(m[2])
+				break
+			}
 		}
 		for _, seg := range strings.Split(strings.ReplaceAll(l, "│", "|"), "|") {
 			seg = strings.TrimSpace(seg)
 			if m := claudeStatusSegRe.FindStringSubmatch(seg); len(m) == 3 {
-				snap.CurrentFamilyID = strings.ToLower(m[1])
-				snap.CurrentModelLabel = strings.TrimSpace(strings.Split(seg, "/")[0])
-				if m[2] != "" {
-					snap.CurrentEffort = strings.ToLower(m[2])
+				if famID := matchKnownClaudeFamily(m[1], families); famID != "" {
+					snap.CurrentFamilyID = famID
+					snap.CurrentModelLabel = strings.TrimSpace(strings.Split(seg, "/")[0])
+					if m[2] != "" {
+						snap.CurrentEffort = strings.ToLower(m[2])
+					}
+					break
 				}
-				break
 			}
 		}
 		if snap.CurrentFamilyID != "" {
@@ -537,14 +798,20 @@ func (p *Provider) InspectModelState(_ context.Context, _, screenTail, transcrip
 		}
 	}
 	if snap.CurrentFamilyID == "" && snap.CurrentModelID != "" {
-		lm := strings.ToLower(snap.CurrentModelID)
-		switch {
-		case strings.Contains(lm, "opus"):
-			snap.CurrentFamilyID = "opus"
-		case strings.Contains(lm, "sonnet"):
-			snap.CurrentFamilyID = "sonnet"
-		case strings.Contains(lm, "haiku"):
-			snap.CurrentFamilyID = "haiku"
+		if fam, _, _, _, ok := parseClaudeModelKey(snap.CurrentModelID); ok {
+			snap.CurrentFamilyID = matchKnownClaudeFamily(fam, families)
+		}
+		if snap.CurrentFamilyID == "" {
+			lm := strings.ToLower(snap.CurrentModelID)
+			for _, f := range families {
+				if f.ID == "default" {
+					continue
+				}
+				if lm == strings.ToLower(f.ID) || strings.Contains(lm, strings.ToLower(f.ID)) {
+					snap.CurrentFamilyID = f.ID
+					break
+				}
+			}
 		}
 	}
 

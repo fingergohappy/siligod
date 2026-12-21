@@ -2293,9 +2293,10 @@ func defaultProviderCatalogs() map[protocol.ProviderID]providerDefaults {
 		},
 		protocol.ProviderClaude: {
 			Models: []protocol.ModelOption{
-				{ID: "opus", Label: "Claude Opus 5.5", ShortLabel: "Opus 5.5", Description: "深度架构与复杂重构", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "high"},
-				{ID: "sonnet", Label: "Claude Sonnet 5.5", ShortLabel: "Sonnet 5.5", Description: "日常主力编码", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "medium"},
-				{ID: "haiku", Label: "Claude Haiku 4.5", ShortLabel: "Haiku 4.5", Description: "极速轻量修改", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "low"},
+				{ID: "opus", Label: "Claude Opus 5.6", ShortLabel: "Opus", Description: "For complex work and everyday tasks", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+				{ID: "fable", Label: "Claude Fable 5.2", ShortLabel: "Fable", Description: "For your toughest challenges", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+				{ID: "sonnet", Label: "Claude Sonnet 5.6", ShortLabel: "Sonnet", Description: "Most efficient for simpler tasks", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+				{ID: "haiku", Label: "Claude Haiku 5.5", ShortLabel: "Haiku", Description: "Fastest for quick answers", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
 			},
 			Commands: []protocol.SlashCommand{
 				{Cmd: "/compact", Description: "压缩当前上下文", Group: "builtin"},
