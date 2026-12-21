@@ -43,6 +43,7 @@ var queueAutoDrainCooldown = 2 * time.Second
 type clientPresence struct {
 	deviceID         string
 	focusedSessionID string
+	background       bool
 }
 
 type liveSessionMeta struct {
@@ -2092,14 +2093,26 @@ func (h *Hub) SetClientFocus(subID uint64, sessionID string) {
 	h.mu.Unlock()
 }
 
-// OnlineDeviceIDs returns the deduplicated list of deviceIds with active WS connections.
+// SetClientState records whether a connected WS client is in foreground or background.
+// Background clients keep their WS socket open for fast resume while still receiving APNs pushes.
+func (h *Hub) SetClientState(subID uint64, state string) {
+	bg := strings.EqualFold(strings.TrimSpace(state), "background")
+	h.mu.Lock()
+	if p, ok := h.onlineClients[subID]; ok {
+		p.background = bg
+		h.onlineClients[subID] = p
+	}
+	h.mu.Unlock()
+}
+
+// OnlineDeviceIDs returns the deduplicated list of foreground deviceIds with active WS connections.
 func (h *Hub) OnlineDeviceIDs() []string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	seen := make(map[string]struct{})
 	var out []string
 	for _, p := range h.onlineClients {
-		if p.deviceID == "" {
+		if p.deviceID == "" || p.background {
 			continue
 		}
 		if _, dup := seen[p.deviceID]; !dup {

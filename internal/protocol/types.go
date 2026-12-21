@@ -412,8 +412,9 @@ type EventEnvelope struct {
 
 // ClientWSMessage represents an upstream WebSocket control message from iOS.
 type ClientWSMessage struct {
-	Type       string   `json:"type"` // session.focus | terminal.subscribe | terminal.unsubscribe | terminal.input | terminal.resize | ping
+	Type       string   `json:"type"` // session.focus | client.state | terminal.subscribe | terminal.unsubscribe | terminal.input | terminal.resize | ping
 	SessionID  string   `json:"sessionId,omitempty"`
+	State      string   `json:"state,omitempty"` // foreground | background
 	Cols       int      `json:"cols,omitempty"`
 	Rows       int      `json:"rows,omitempty"`
 	Text       string   `json:"text,omitempty"`

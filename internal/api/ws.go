@@ -16,8 +16,8 @@ import (
 )
 
 var (
-	wsPingInterval = 25 * time.Second
-	wsPongTimeout  = 10 * time.Second
+	wsPingInterval = 15 * time.Second
+	wsPongTimeout  = 5 * time.Second
 )
 
 func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
@@ -247,6 +247,8 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 			})
 		case "session.focus":
 			s.hub.SetClientFocus(subID, msg.SessionID)
+		case "client.state":
+			s.hub.SetClientState(subID, msg.State)
 		case "terminal.subscribe":
 			subscribeTerm(msg.SessionID)
 		case "terminal.unsubscribe":

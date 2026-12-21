@@ -2506,3 +2506,85 @@ func TestReconcileMachineBootPurgesStaleSessionsOnReboot(t *testing.T) {
 		t.Fatalf("timed out waiting for session.remove on reboot")
 	}
 }
+
+func TestClientStateBackgroundReceivesAPNs(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	h := New(st, "fedora")
+	sess := protocol.AgentSession{
+		ID:        "sess-bg-1",
+		Title:     "bg-test",
+		Provider:  protocol.ProviderClaude,
+		MachineID: "fedora",
+		PaneID:    "%1",
+		Attached:  true,
+		Status:    protocol.StatusRunning,
+		UpdatedAt: nowUTC(),
+		Queue:     []protocol.QueuedPrompt{},
+	}
+	if err := st.UpsertSession(ctx, sess); err != nil {
+		t.Fatalf("upsert session: %v", err)
+	}
+	_, _ = st.UpsertDevice(ctx, protocol.APNsDeviceRegistration{
+		DeviceID:    "iphone-bg",
+		APNsToken:   "tok-bg",
+		Environment: "production",
+	})
+
+	alertCh := make(chan []string, 4)
+	h.SetNotifier(&liveActivityAnd410Notifier{
+		laHitCh:    make(chan struct{}, 4),
+		alertHitCh: make(chan struct{}, 4),
+		nextAlertFn: func(devices []protocol.APNsDeviceRegistration, _ push.Notification) error {
+			ids := make([]string, len(devices))
+			for i, d := range devices {
+				ids[i] = d.DeviceID
+			}
+			alertCh <- ids
+			return nil
+		},
+	})
+
+	subID, _, cancel := h.SubscribeEventsWithDevice("iphone-bg")
+	defer cancel()
+
+	// 1. Default (foreground): must skip APNs.
+	h.notifyAsync(ctx, sess, push.Notification{Category: push.CategoryTurnDone, SessionID: sess.ID, Title: "t1", Body: "b1"})
+	select {
+	case ids := <-alertCh:
+		t.Fatalf("expected foreground WS client to skip APNs, got %v", ids)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. Background: WS stays open, APNs must be delivered immediately.
+	h.SetClientState(subID, "background")
+	if got := h.OnlineDeviceIDs(); len(got) != 0 {
+		t.Fatalf("expected background client excluded from OnlineDeviceIDs, got %v", got)
+	}
+	h.notifyAsync(ctx, sess, push.Notification{Category: push.CategoryTurnDone, SessionID: sess.ID, Title: "t2", Body: "b2"})
+	select {
+	case ids := <-alertCh:
+		if len(ids) != 1 || ids[0] != "iphone-bg" {
+			t.Fatalf("expected iphone-bg to receive APNs in background, got %v", ids)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for APNs while client is in background")
+	}
+
+	// 3. Back to foreground: APNs must be skipped again.
+	h.SetClientState(subID, "foreground")
+	if got := h.OnlineDeviceIDs(); len(got) != 1 || got[0] != "iphone-bg" {
+		t.Fatalf("expected foreground client back in OnlineDeviceIDs, got %v", got)
+	}
+	h.notifyAsync(ctx, sess, push.Notification{Category: push.CategoryTurnDone, SessionID: sess.ID, Title: "t3", Body: "b3"})
+	select {
+	case ids := <-alertCh:
+		t.Fatalf("expected foreground WS client to skip APNs after resume, got %v", ids)
+	case <-time.After(150 * time.Millisecond):
+	}
+}

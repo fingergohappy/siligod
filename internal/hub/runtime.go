@@ -1640,7 +1640,7 @@ func (h *Hub) handlePushError(ctx context.Context, kind string, err error) {
 	log.Printf("push %s failed: %v", kind, err)
 }
 
-// notifyAsync dispatches APNs/Relay/Bark ONLY to registered devices that do NOT currently have an active WS connection.
+// notifyAsync dispatches APNs/Relay/Bark to registered devices that do NOT currently have a foreground WS connection.
 func (h *Hub) notifyAsync(ctx context.Context, sess protocol.AgentSession, n push.Notification) {
 	if !sess.Attached || sess.Muted {
 		return
@@ -1649,7 +1649,7 @@ func (h *Hub) notifyAsync(ctx context.Context, sess protocol.AgentSession, n pus
 	notifier := h.notifier
 	onlineSet := make(map[string]struct{}, len(h.onlineClients))
 	for _, p := range h.onlineClients {
-		if p.deviceID != "" {
+		if p.deviceID != "" && !p.background {
 			onlineSet[p.deviceID] = struct{}{}
 		}
 	}
@@ -1662,8 +1662,10 @@ func (h *Hub) notifyAsync(ctx context.Context, sess protocol.AgentSession, n pus
 		return
 	}
 	offline := make([]protocol.APNsDeviceRegistration, 0, len(devices))
+	skippedFG := 0
 	for _, dev := range devices {
 		if _, isOnline := onlineSet[dev.DeviceID]; isOnline {
+			skippedFG++
 			continue
 		}
 		offline = append(offline, dev)
@@ -1678,12 +1680,12 @@ func (h *Hub) notifyAsync(ctx context.Context, sess protocol.AgentSession, n pus
 			h.handlePushError(pCtx, "alert", err)
 			return
 		}
-		log.Printf("push alert delivered: session=%s category=%s targets=%d", n.SessionID, n.Category, len(offline))
+		log.Printf("push alert delivered: session=%s category=%s targets=%d skipped_fg=%d", n.SessionID, n.Category, len(offline), skippedFG)
 	}()
 }
 
-// updateLiveActivityAsync dispatches throttled ActivityKit push-to-update notifications to offline devices
-// that have registered a LiveActivityToken for this session.
+// updateLiveActivityAsync dispatches throttled ActivityKit push-to-update notifications to devices
+// without an active foreground WS connection that have registered a LiveActivityToken for this session.
 func (h *Hub) updateLiveActivityAsync(ctx context.Context, sess protocol.AgentSession, stepText string, pendingAction string) {
 	if !sess.Attached {
 		return
@@ -1692,7 +1694,7 @@ func (h *Hub) updateLiveActivityAsync(ctx context.Context, sess protocol.AgentSe
 	notifier := h.notifier
 	onlineSet := make(map[string]struct{}, len(h.onlineClients))
 	for _, p := range h.onlineClients {
-		if p.deviceID != "" {
+		if p.deviceID != "" && !p.background {
 			onlineSet[p.deviceID] = struct{}{}
 		}
 	}

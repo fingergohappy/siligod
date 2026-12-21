@@ -184,4 +184,23 @@ func TestBuildLiveActivityEndEventAndRelay410InvalidToken(t *testing.T) {
 	if len(invalidLA) != 1 || invalidLA[0].DeviceID != "ios-stale" || invalidLA[0].Kind != TokenKindLiveActivity || invalidLA[0].Token != "tok-la-old" {
 		t.Fatalf("unexpected liveactivity invalid tokens: %+v (err=%v)", invalidLA, errLA)
 	}
+
+	// DeviceTokenNotForTopic (HTTP 400 from old bundle token) must also produce InvalidTokenError.
+	topicSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"ok":false,"apnsStatus":400,"reason":"DeviceTokenNotForTopic","invalidToken":false}`))
+	}))
+	defer topicSrv.Close()
+	topicRelay := NewRelayNotifier(topicSrv.URL, "sec")
+	errTopic := topicRelay.Notify(context.Background(), devs, Notification{
+		Category:  CategoryTurnDone,
+		Title:     "Done",
+		Body:      "ok",
+		SessionID: "sess-1",
+	})
+	invalidTopic := ExtractInvalidTokenErrors(errTopic)
+	if len(invalidTopic) != 1 || invalidTopic[0].DeviceID != "ios-stale" || invalidTopic[0].Reason != "DeviceTokenNotForTopic" || invalidTopic[0].Status != http.StatusBadRequest {
+		t.Fatalf("expected DeviceTokenNotForTopic to return InvalidTokenError, got %+v (err=%v)", invalidTopic, errTopic)
+	}
 }

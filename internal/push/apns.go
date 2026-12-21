@@ -131,7 +131,7 @@ func (a *APNsNotifier) Notify(ctx context.Context, devices []protocol.APNsDevice
 		if err != nil {
 			errs = append(errs, fmt.Errorf("apns push %s: %w", dev.DeviceID, err))
 		} else if !res.Sent() {
-			if res.StatusCode == http.StatusGone || res.Reason == apns2.ReasonUnregistered || res.Reason == apns2.ReasonBadDeviceToken {
+			if res.StatusCode == http.StatusGone || res.Reason == apns2.ReasonUnregistered || res.Reason == apns2.ReasonBadDeviceToken || res.Reason == apns2.ReasonDeviceTokenNotForTopic {
 				errs = append(errs, &InvalidTokenError{
 					DeviceID: dev.DeviceID,
 					Kind:     TokenKindAPNs,
@@ -172,7 +172,7 @@ func (a *APNsNotifier) UpdateLiveActivity(ctx context.Context, devices []protoco
 		if err != nil {
 			errs = append(errs, fmt.Errorf("apns liveactivity %s: %w", dev.DeviceID, err))
 		} else if !res.Sent() {
-			if res.StatusCode == http.StatusGone || res.Reason == apns2.ReasonUnregistered || res.Reason == apns2.ReasonBadDeviceToken {
+			if res.StatusCode == http.StatusGone || res.Reason == apns2.ReasonUnregistered || res.Reason == apns2.ReasonBadDeviceToken || res.Reason == apns2.ReasonDeviceTokenNotForTopic {
 				errs = append(errs, &InvalidTokenError{
 					DeviceID: dev.DeviceID,
 					Kind:     TokenKindLiveActivity,

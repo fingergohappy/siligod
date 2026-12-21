@@ -108,7 +108,7 @@ func (r *RelayNotifier) post(ctx context.Context, path string, body []byte, devi
 		if reason == "" {
 			reason = strings.TrimSpace(parsed.Error)
 		}
-		if resp.StatusCode == http.StatusGone || parsed.InvalidToken || reason == "Unregistered" || reason == "BadDeviceToken" {
+		if resp.StatusCode == http.StatusGone || parsed.InvalidToken || reason == "Unregistered" || reason == "BadDeviceToken" || reason == "DeviceTokenNotForTopic" {
 			return &InvalidTokenError{
 				DeviceID: deviceID,
 				Kind:     kind,
