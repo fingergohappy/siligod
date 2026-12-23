@@ -1,7 +1,7 @@
 ---
 name: siligo
 description: |
-  Connect, rename, send images/files to, or disconnect from the user's native iOS workbench (`SiliGo` / `siligod`) from a running tmux coding agent (agy, Claude Code, Codex, Pi). Use whenever the user says "join siligo", "attach siligo", "加入 siligo", "连上 siligo", "接入 siligo", "连上手机", "发到 siligo", "发到手机", "把这张图发到手机", "把截图发给我", "把图发到 siligo", "siligo 改名叫...", "改名叫...", "退出 siligo", "断开 siligo", "leave siligo", "detach siligo", or "send image to siligo". Attaching connects this tmux pane to the SiliGo iOS app so replies sync automatically via native transcripts and the user can reply or send images from iPhone straight into this pane.
+  Connect this tmux agent pane to the user's SiliGo iOS app, rename it, send images or files to the phone, or disconnect. Use for "接入 siligo", "连上 siligo", "连上手机", "发到手机", "把截图发给我", "siligo 改名叫...", "退出 siligo", "join siligo".
 ---
 
 # siligo (SiliGo · Native iOS Agent Workbench)
