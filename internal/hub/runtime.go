@@ -1664,6 +1664,9 @@ func (h *Hub) notifyAsync(ctx context.Context, sess protocol.AgentSession, n pus
 	offline := make([]protocol.APNsDeviceRegistration, 0, len(devices))
 	skippedFG := 0
 	for _, dev := range devices {
+		if strings.TrimSpace(dev.APNsToken) == "" && strings.TrimSpace(dev.BarkURL) == "" {
+			continue
+		}
 		if _, isOnline := onlineSet[dev.DeviceID]; isOnline {
 			skippedFG++
 			continue
@@ -1671,6 +1674,9 @@ func (h *Hub) notifyAsync(ctx context.Context, sess protocol.AgentSession, n pus
 		offline = append(offline, dev)
 	}
 	if len(offline) == 0 {
+		if skippedFG > 0 {
+			log.Printf("push alert skipped: session=%s category=%s skipped_fg=%d", n.SessionID, n.Category, skippedFG)
+		}
 		return
 	}
 	go func() {

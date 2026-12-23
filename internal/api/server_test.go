@@ -614,3 +614,90 @@ func TestClientWSPingTimeoutEvictsDeadDevice(t *testing.T) {
 		t.Fatalf("expected server to close unresponsive WS client after ping timeout")
 	}
 }
+
+
+func TestClientWSReplayOver256DoesNotDeadlockAndEvictsOnlinePresence(t *testing.T) {
+	origInterval, origTimeout := wsPingInterval, wsPongTimeout
+	wsPingInterval = 40 * time.Millisecond
+	wsPongTimeout = 40 * time.Millisecond
+	t.Cleanup(func() {
+		wsPingInterval = origInterval
+		wsPongTimeout = origTimeout
+	})
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "ws-replay.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	const totalEvents = 320
+	for i := 0; i < totalEvents; i++ {
+		if _, err := st.AppendEvent(ctx, protocol.EventToolStep, "sess-replay", map[string]any{"i": i}); err != nil {
+			t.Fatalf("append event %d: %v", i, err)
+		}
+	}
+
+	h := hub.New(st, "fedora")
+	srv := NewServer(h, Options{AuthToken: "tok"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Active reader drains all >256 replayed events without deadlock, then disconnects cleanly.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws?after_seq=1"
+	hdr := http.Header{
+		"Authorization":      []string{"Bearer tok"},
+		"X-SiliGo-Device-ID": []string{"replay-iphone"},
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+
+	readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer readCancel()
+	received := 0
+	want := totalEvents - 1
+	for received < want {
+		var ev protocol.EventEnvelope
+		if err := wsjson.Read(readCtx, conn, &ev); err != nil {
+			t.Fatalf("read replayed event %d/%d: %v", received, want, err)
+		}
+		received++
+	}
+	_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.OnlineDeviceIDs()) == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ids := h.OnlineDeviceIDs(); len(ids) != 0 {
+		t.Fatalf("expected replay-iphone evicted after close, got online=%v", ids)
+	}
+
+	// 2. Stalled client that never reads during >256 replay must still be evicted by ping timeout.
+	hdrStalled := http.Header{
+		"Authorization":      []string{"Bearer tok"},
+		"X-SiliGo-Device-ID": []string{"stalled-replay-iphone"},
+	}
+	stalledConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdrStalled})
+	if err != nil {
+		t.Fatalf("stalled ws dial: %v", err)
+	}
+	defer stalledConn.CloseNow()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.OnlineDeviceIDs()) == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ids := h.OnlineDeviceIDs(); len(ids) != 0 {
+		t.Fatalf("expected stalled-replay-iphone evicted after ping timeout, got online=%v", ids)
+	}
+}

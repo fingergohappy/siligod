@@ -57,10 +57,12 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 
 	// Single outbound channel serialized by one writer goroutine.
 	outCh := make(chan protocol.EventEnvelope, 256)
-	enqueue := func(ev protocol.EventEnvelope) {
+	enqueue := func(ev protocol.EventEnvelope) bool {
 		select {
 		case outCh <- ev:
+			return true
 		case <-ctx.Done():
+			return false
 		}
 	}
 
@@ -131,54 +133,8 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Replay missed events if after_seq > 0.
-	var lastSentSeq int64
-	if afterSeq > 0 {
-		evResp, err := s.hub.EventsSince(ctx, afterSeq, 1000)
-		if err == nil {
-			if evResp.ResyncRequired {
-				payload, _ := json.Marshal(protocol.ResyncRequiredPayload{
-					AfterSeq:       afterSeq,
-					MinRetainedSeq: evResp.MinRetainedSeq,
-					LatestSeq:      evResp.LatestSeq,
-				})
-				enqueue(protocol.EventEnvelope{
-					Seq:     0,
-					TS:      time.Now().UTC().Format(time.RFC3339),
-					Type:    protocol.EventResyncRequired,
-					Payload: payload,
-				})
-				lastSentSeq = evResp.LatestSeq
-			} else {
-				for _, ev := range evResp.Events {
-					enqueue(ev)
-					if ev.Seq > lastSentSeq {
-						lastSentSeq = ev.Seq
-					}
-				}
-			}
-		}
-	}
-
-	// Forward live durable events strictly newer than lastSentSeq.
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case ev := <-liveCh:
-				if ev.Seq > 0 && ev.Seq <= lastSentSeq {
-					continue
-				}
-				if ev.Seq > lastSentSeq {
-					lastSentSeq = ev.Seq
-				}
-				enqueue(ev)
-			}
-		}
-	}()
-
 	// Dedicated writer goroutine (coder/websocket forbids concurrent writes).
+	// Started BEFORE replay so large replays (>cap(outCh)) can drain without deadlocking.
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
@@ -192,6 +148,62 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 				writeCancel()
 				if err != nil {
 					cancel()
+					_ = conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+
+	// Replay missed events and forward live durable events strictly newer than lastSentSeq
+	// inside a background goroutine so the reader and ping loops start immediately.
+	forwardDone := make(chan struct{})
+	go func() {
+		defer close(forwardDone)
+		var lastSentSeq int64
+		if afterSeq > 0 {
+			evResp, err := s.hub.EventsSince(ctx, afterSeq, 1000)
+			if err == nil {
+				if evResp.ResyncRequired {
+					payload, _ := json.Marshal(protocol.ResyncRequiredPayload{
+						AfterSeq:       afterSeq,
+						MinRetainedSeq: evResp.MinRetainedSeq,
+						LatestSeq:      evResp.LatestSeq,
+					})
+					if !enqueue(protocol.EventEnvelope{
+						Seq:     0,
+						TS:      time.Now().UTC().Format(time.RFC3339),
+						Type:    protocol.EventResyncRequired,
+						Payload: payload,
+					}) {
+						return
+					}
+					lastSentSeq = evResp.LatestSeq
+				} else {
+					for _, ev := range evResp.Events {
+						if !enqueue(ev) {
+							return
+						}
+						if ev.Seq > lastSentSeq {
+							lastSentSeq = ev.Seq
+						}
+					}
+				}
+			}
+		}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-liveCh:
+				if ev.Seq > 0 && ev.Seq <= lastSentSeq {
+					continue
+				}
+				if ev.Seq > lastSentSeq {
+					lastSentSeq = ev.Seq
+				}
+				if !enqueue(ev) {
 					return
 				}
 			}
@@ -231,6 +243,8 @@ func (s *Server) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		var msg protocol.ClientWSMessage
 		if err := wsjson.Read(ctx, conn, &msg); err != nil {
 			cancel()
+			_ = conn.CloseNow()
+			<-forwardDone
 			<-writerDone
 			<-pingDone
 			return
